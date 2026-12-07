@@ -14,44 +14,52 @@ enum class SmoothingPreset(
   val followAlpha: Float,
   val maxCorrectionRadPerSec: Float,
 ) {
-  ACTION_FAST("Action Fast", followAlpha = 0.88f, maxCorrectionRadPerSec = 40f),
-  BALANCED("Balanced Sport", followAlpha = 0.65f, maxCorrectionRadPerSec = 28f),
-  CINEMA_SMOOTH("Cinema Smooth", followAlpha = 0.38f, maxCorrectionRadPerSec = 16f),
+  ACTION_FAST("Action Fast", followAlpha = 0.90f, maxCorrectionRadPerSec = 42f),
+  BALANCED("Balanced Sport", followAlpha = 0.68f, maxCorrectionRadPerSec = 28f),
+  CINEMA_SMOOTH("Cinema Smooth", followAlpha = 0.40f, maxCorrectionRadPerSec = 16f),
 }
 
+/**
+ * Calibrated Quaternion One-Euro filter + homography margin profiles modeled on flagship
+ * stabilization curves (Light Walk ~1.10x, Action Steady ~1.12x, Max Action ~1.16x upright).
+ */
 enum class EisStrength(
   val label: String,
   val shortLabel: String,
-  val maxShiftUv: Float,
-  val gainUvPerRad: Float,
-  val washoutTauSec: Float,
+  val minCutoffHz: Float,
+  val beta: Float,
+  val dCutoffHz: Float,
+  val cropMarginUv: Float,
 ) {
   LIGHT(
-    label = "Light Walk",
-    shortLabel = "LIGHT",
-    maxShiftUv = 0.032f,
-    gainUvPerRad = 0.72f,
-    washoutTauSec = 0.32f,
+    label = "Light Wide (~1.10x)",
+    shortLabel = "1.10x",
+    minCutoffHz = 1.45f,
+    beta = 0.075f,
+    dCutoffHz = 1.0f,
+    cropMarginUv = 0.045f,
   ),
   BALANCED(
-    label = "Sport Smooth",
-    shortLabel = "SPORT",
-    maxShiftUv = 0.055f,
-    gainUvPerRad = 0.95f,
-    washoutTauSec = 0.45f,
+    label = "Action Steady (~1.12x)",
+    shortLabel = "1.12x",
+    minCutoffHz = 0.72f,
+    beta = 0.042f,
+    dCutoffHz = 1.0f,
+    cropMarginUv = 0.055f,
   ),
   ACTION_MAX(
-    label = "Smart 3-Axis Max",
-    shortLabel = "MAX",
-    maxShiftUv = 0.075f,
-    gainUvPerRad = 1.18f,
-    washoutTauSec = 0.58f,
+    label = "Cinema Lock (~1.16x)",
+    shortLabel = "1.16x",
+    minCutoffHz = 0.42f,
+    beta = 0.025f,
+    dCutoffHz = 1.0f,
+    cropMarginUv = 0.068f,
   ),
 }
 
 enum class CropStrategy(val label: String) {
-  CONSTANT_ACTION("Constant FOV (Zero Breathing)"),
-  DYNAMIC_MAX_FOV("Dynamic Max FOV"),
+  DYNAMIC_MAX_FOV("Dynamic Minimal (~1.12x)"),
+  CONSTANT_ACTION("Constant 360° (Zero Breathing)"),
 }
 
 enum class VideoQualityOption(val label: String, val shortLabel: String) {
@@ -84,7 +92,9 @@ data class SensorTelemetry(
   val appliedRollDeg: Float = 0f,
   val pitchDeg: Float = 0f,
   val angularVelocityDegPerSec: Float = 0f,
-  val cropScale: Float = 1f,
+  val cropScale: Float = 1.12f,
+  val eisPitchDeg: Float = 0f,
+  val eisYawDeg: Float = 0f,
   val eisShiftXUv: Float = 0f,
   val eisShiftYUv: Float = 0f,
   val eisLoadPercent: Int = 0,
@@ -109,13 +119,13 @@ data class CameraUiState(
   val horizonMode: HorizonMode = HorizonMode.LOCK_360,
   val smoothingPreset: SmoothingPreset = SmoothingPreset.ACTION_FAST,
   val smartEisEnabled: Boolean = true,
-  val eisStrength: EisStrength = EisStrength.ACTION_MAX,
+  val eisStrength: EisStrength = EisStrength.BALANCED,
   val mirrorCenterLock: Boolean = true,
   val strictLensIsolation: Boolean = true,
-  val cropStrategy: CropStrategy = CropStrategy.CONSTANT_ACTION,
+  val cropStrategy: CropStrategy = CropStrategy.DYNAMIC_MAX_FOV,
   val qualityOption: VideoQualityOption = VideoQualityOption.FHD_1080,
   val fpsOption: TargetFpsOption = TargetFpsOption.FPS_60,
-  val gyroLeadMs: Float = 16f,
+  val gyroLeadMs: Float = 12f,
   val mirrorFlip: Boolean = false,
   val showHorizonHud: Boolean = true,
   val showRuleOfThirds: Boolean = true,
@@ -131,7 +141,7 @@ data class CameraUiState(
   val cameraError: String? = null,
   val statusBanner: String? = null,
   val activeFrameRate: Int = 0,
-  val activeResolution: Size = Size(1920, 1080),
+  val activeResolution: Size = Size(1080, 1920),
   val telemetry: SensorTelemetry = SensorTelemetry(),
   val recentClips: List<RecordedClip> = emptyList(),
   val previewClip: RecordedClip? = null,

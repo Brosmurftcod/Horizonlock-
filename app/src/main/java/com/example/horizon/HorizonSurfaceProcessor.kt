@@ -9,7 +9,6 @@ import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
-import android.opengl.Matrix
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
@@ -24,11 +23,12 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.Executor
+import kotlin.math.max
 
 /**
- * Hardware-accelerated OpenGL ES 2.0 CameraX SurfaceProcessor that performs real-time
- * 360-degree Horizon Lock + adaptive inscribed crop + optional mirror flip on the GPU for both
- * live Preview and VideoCapture MediaCodec encoder streams simultaneously.
+ * Hardware-accelerated OpenGL ES 2.0 CameraX SurfaceProcessor executing per-pixel 3x3 rotational
+ * homography H = K * R_eis * K^-1 * M_roll_crop_mirror in the fragment shader for simultaneous
+ * 9:16 Preview and MediaCodec VideoCapture streams.
  */
 class HorizonSurfaceProcessor(
   private val sensorEngine: HorizonSensorEngine,
@@ -41,14 +41,11 @@ class HorizonSurfaceProcessor(
     private const val VERTEX_SHADER =
       """
       attribute vec4 aPosition;
-      attribute vec4 aTexCoord;
-      uniform mat4 uSurfaceMatrix;
-      uniform mat4 uStabilizeMatrix;
+      attribute vec2 aTexCoord;
       varying vec2 vTexCoord;
       void main() {
         gl_Position = aPosition;
-        vec4 stabilizedUv = uStabilizeMatrix * aTexCoord;
-        vTexCoord = (uSurfaceMatrix * stabilizedUv).xy;
+        vTexCoord = aTexCoord;
       }
       """
 
@@ -61,9 +58,14 @@ class HorizonSurfaceProcessor(
       precision mediump float;
       #endif
       varying vec2 vTexCoord;
+      uniform mat3 uHomography;
+      uniform mat4 uSurfaceMatrix;
       uniform samplerExternalOES sTexture;
       void main() {
-        vec2 uv = clamp(vTexCoord, vec2(0.001), vec2(0.999));
+        vec3 projected = uHomography * vec3(vTexCoord, 1.0);
+        vec2 normUv = projected.xy / max(projected.z, 0.0001);
+        vec2 sensorUv = (uSurfaceMatrix * vec4(normUv, 0.0, 1.0)).xy;
+        vec2 uv = clamp(sensorUv, vec2(0.001), vec2(0.999));
         gl_FragColor = texture2D(sTexture, uv);
       }
       """
@@ -105,8 +107,8 @@ class HorizonSurfaceProcessor(
   private var programId = 0
   private var aPositionLoc = -1
   private var aTexCoordLoc = -1
+  private var uHomographyLoc = -1
   private var uSurfaceMatrixLoc = -1
-  private var uStabilizeMatrixLoc = -1
   private var oesTextureId = -1
 
   private var vertexBuffer: FloatBuffer? = null
@@ -114,24 +116,23 @@ class HorizonSurfaceProcessor(
 
   private var inputSurfaceTexture: SurfaceTexture? = null
   private var inputSurface: Surface? = null
-  private var inputSize: Size = Size(1920, 1080)
+  private var inputSize: Size = Size(1080, 1920)
 
   private val outputTargets = mutableMapOf<SurfaceOutput, OutputTarget>()
 
   private val stMatrix = FloatArray(16)
   private val surfaceMatrix = FloatArray(16)
-  private val stabilizeMatrix = FloatArray(16)
-  private val tempMatrixA = FloatArray(16)
-  private val tempMatrixB = FloatArray(16)
+  private var smoothedDynamicCropScale = 1.12f
 
   @Volatile private var isReleased = false
   @Volatile var isGlHealthy: Boolean = false
     private set
   @Volatile private var horizonMode: HorizonMode = HorizonMode.LOCK_360
-  @Volatile private var cropStrategy: CropStrategy = CropStrategy.CONSTANT_ACTION
+  @Volatile private var cropStrategy: CropStrategy = CropStrategy.DYNAMIC_MAX_FOV
   @Volatile private var smartEisEnabled: Boolean = true
   @Volatile private var mirrorFlip: Boolean = false
   @Volatile private var isFrontCamera: Boolean = false
+  @Volatile private var activeHorizontalFovDeg: Float = 105f
 
   @Volatile var onFrameProcessed: ((Size) -> Unit)? = null
   @Volatile var onGlError: ((String) -> Unit)? = null
@@ -146,26 +147,21 @@ class HorizonSurfaceProcessor(
     smartEisEnabled: Boolean,
     mirrorFlip: Boolean,
     isFrontCamera: Boolean,
+    horizontalFovDeg: Float,
   ) {
     this.horizonMode = mode
     this.cropStrategy = cropStrategy
     this.smartEisEnabled = smartEisEnabled
     this.mirrorFlip = mirrorFlip
     this.isFrontCamera = isFrontCamera
+    this.activeHorizontalFovDeg = horizontalFovDeg.coerceIn(30f, 145f)
   }
 
   private fun hasValidDisplay(): Boolean =
     eglDisplay != null && eglDisplay != EGL14.EGL_NO_DISPLAY
 
-  private fun hasValidContext(): Boolean =
-    eglContext != null && eglContext != EGL14.EGL_NO_CONTEXT
-
-  private fun hasValidPbuffer(): Boolean =
-    pbufferSurface != null && pbufferSurface != EGL14.EGL_NO_SURFACE
-
   fun createCameraEffect(onError: (Throwable) -> Unit): CameraEffect? {
     if (!isGlHealthy && !hasValidDisplay()) {
-      // Wait briefly if GL init is still finishing on startup thread, otherwise let caller inspect
       runCatching { Thread.sleep(25L) }
     }
     if (!isGlHealthy) return null
@@ -411,8 +407,8 @@ class HorizonSurfaceProcessor(
     programId = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
     aPositionLoc = GLES20.glGetAttribLocation(programId, "aPosition")
     aTexCoordLoc = GLES20.glGetAttribLocation(programId, "aTexCoord")
+    uHomographyLoc = GLES20.glGetUniformLocation(programId, "uHomography")
     uSurfaceMatrixLoc = GLES20.glGetUniformLocation(programId, "uSurfaceMatrix")
-    uStabilizeMatrixLoc = GLES20.glGetUniformLocation(programId, "uStabilizeMatrix")
 
     val textures = IntArray(1)
     GLES20.glGenTextures(1, textures, 0)
@@ -494,11 +490,12 @@ class HorizonSurfaceProcessor(
     val strategy = cropStrategy
     val mirror = mirrorFlip
     val comp = sensorEngine.queryCompensatedFrame(frameTimestampNs)
-    // Rear camera compensates -rollRad; Front camera output is horizontally mirrored by CameraX
     val signedRollRad = if (isFrontCamera) comp.rollRad else -comp.rollRad
-    val eisX = if (smartEisEnabled) (if (isFrontCamera) -comp.eisShiftXUv else comp.eisShiftXUv) else 0f
-    val eisY = if (smartEisEnabled) comp.eisShiftYUv else 0f
-    val eisMargin = if (smartEisEnabled) comp.maxEisShiftUv else 0f
+    val eisPitchRad = if (smartEisEnabled) comp.eisPitchRad else 0f
+    val eisYawRad =
+      if (smartEisEnabled) (if (isFrontCamera) -comp.eisYawRad else comp.eisYawRad) else 0f
+    val eisMargin = if (smartEisEnabled) comp.maxEisMarginUv else 0f
+    val fovDeg = activeHorizontalFovDeg
 
     if (outputTargets.isEmpty()) return
 
@@ -523,7 +520,7 @@ class HorizonSurfaceProcessor(
 
       target.surfaceOutput.updateTransformMatrix(surfaceMatrix, stMatrix)
 
-      val cropScale =
+      val baseCropScale =
         HorizonMath.computeInscribedCropScale(
           sourceWidth = outW,
           sourceHeight = outH,
@@ -534,24 +531,47 @@ class HorizonSurfaceProcessor(
           cropStrategy = strategy,
           maxEisShiftUv = eisMargin,
         )
-      reportedCropScale = cropScale
 
-      buildStabilizeMatrix(
-        outWidth = outW.toFloat(),
-        outHeight = outH.toFloat(),
-        rollRad = signedRollRad,
-        cropScale = cropScale,
-        mirror = mirror,
-        eisShiftXUv = eisX,
-        eisShiftYUv = eisY,
-      )
+      val exactSafeCrop =
+        HorizonMath.computeHomographySafeCropScale(
+          outWidth = outW.toFloat(),
+          outHeight = outH.toFloat(),
+          horizontalFovDeg = fovDeg,
+          rollRad = signedRollRad,
+          pitchRad = eisPitchRad,
+          yawRad = eisYawRad,
+          initialCropScale = baseCropScale,
+          mirror = mirror,
+        )
+
+      // Smooth release downward without sudden zoom jumps; expand immediately if needed to block borders
+      smoothedDynamicCropScale =
+        if (exactSafeCrop >= smoothedDynamicCropScale) {
+          exactSafeCrop
+        } else {
+          max(exactSafeCrop, smoothedDynamicCropScale + 0.16f * (exactSafeCrop - smoothedDynamicCropScale))
+        }
+      val activeCrop = smoothedDynamicCropScale.coerceAtLeast(1.0f)
+      reportedCropScale = activeCrop
+
+      val homographyColMajor =
+        HorizonMath.buildHomographyColumnMajor(
+          outWidth = outW.toFloat(),
+          outHeight = outH.toFloat(),
+          horizontalFovDeg = fovDeg,
+          rollRad = signedRollRad,
+          pitchRad = eisPitchRad,
+          yawRad = eisYawRad,
+          cropScale = activeCrop,
+          mirror = mirror,
+        )
 
       GLES20.glUseProgram(programId)
       GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
       GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
 
+      GLES20.glUniformMatrix3fv(uHomographyLoc, 1, false, homographyColMajor, 0)
       GLES20.glUniformMatrix4fv(uSurfaceMatrixLoc, 1, false, surfaceMatrix, 0)
-      GLES20.glUniformMatrix4fv(uStabilizeMatrixLoc, 1, false, stabilizeMatrix, 0)
 
       val vb = vertexBuffer ?: continue
       val tb = texCoordBuffer ?: continue
@@ -571,42 +591,6 @@ class HorizonSurfaceProcessor(
 
     sensorEngine.updateLatestCropScale(reportedCropScale)
     onFrameProcessed?.invoke(reportedSize)
-  }
-
-  /**
-   * Builds uStabilizeMatrix mapping output UV [0,1]^2 -> centered isotropic px -> mirror ->
-   * inscribed crop zoom -> horizon rotation -> UV [0,1]^2.
-   */
-  private fun buildStabilizeMatrix(
-    outWidth: Float,
-    outHeight: Float,
-    rollRad: Float,
-    cropScale: Float,
-    mirror: Boolean,
-    eisShiftXUv: Float,
-    eisShiftYUv: Float,
-  ) {
-    Matrix.setIdentityM(stabilizeMatrix, 0)
-    // T_back + 3-Axis Pitch/Yaw EIS Shift inside reserved UV border: 0.5 + shift
-    Matrix.translateM(stabilizeMatrix, 0, 0.5f + eisShiftXUv, 0.5f + eisShiftYUv, 0f)
-    // S_to_uv: (1/w, 1/h)
-    Matrix.scaleM(stabilizeMatrix, 0, 1f / outWidth, 1f / outHeight, 1f)
-    // Rotate Z
-    val deg = Math.toDegrees(rollRad.toDouble()).toFloat()
-    Matrix.setRotateM(tempMatrixA, 0, deg, 0f, 0f, 1f)
-    Matrix.multiplyMM(tempMatrixB, 0, stabilizeMatrix, 0, tempMatrixA, 0)
-    // Crop scale (zoom in by dividing lookup vector by cropScale)
-    val invScale = 1f / cropScale.coerceAtLeast(1f)
-    Matrix.scaleM(tempMatrixB, 0, invScale, invScale, 1f)
-    // Optional horizontal mirror flip
-    if (mirror) {
-      Matrix.scaleM(tempMatrixB, 0, -1f, 1f, 1f)
-    }
-    // S_to_px: (w, h)
-    Matrix.scaleM(tempMatrixB, 0, outWidth, outHeight, 1f)
-    // T_center: -0.5, -0.5
-    Matrix.translateM(tempMatrixB, 0, -0.5f, -0.5f, 0f)
-    System.arraycopy(tempMatrixB, 0, stabilizeMatrix, 0, 16)
   }
 
   private fun buildProgram(vertexSrc: String, fragmentSrc: String): Int {

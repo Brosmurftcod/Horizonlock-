@@ -11,19 +11,18 @@ import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
-import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.sign
 
 /**
  * High-frequency hardware IMU fusion engine (Game Rotation Vector + Uncalibrated/Calibrated Gyroscope)
- * running on a dedicated high-priority HandlerThread at SENSOR_DELAY_FASTEST (up to 400-500Hz on
- * Snapdragon 8 Gen 3 / Xiaomi 14).
+ * running on a dedicated high-priority HandlerThread at SENSOR_DELAY_FASTEST (up to 400-500Hz).
  *
- * Computes BOTH:
- * 1) Frame-synced 360-degree Roll compensation with latency lead prediction.
- * 2) Smart 3-Axis Pitch/Yaw EIS translation offsets using a motion-adaptive high-pass washout
- *    integrator plus Mirror Center-Lock recentering damping.
+ * Dual-domain stabilization architecture:
+ * 1) Roll Lock: Preserves exact unwrapped 360-degree Horizon Lock with zero jump across +/-180 deg.
+ * 2) Smart 3D EIS: Maintains a fused SO(3) orientation quaternion q_raw smoothed via a speed-adaptive
+ *    Quaternion One-Euro SLERP filter into virtual gimbal q_virtual, outputting calibrated pitch/yaw
+ *    angular delta (radians) synced per lens FOV for 3x3 GPU rotational homography (K * R * K^-1).
  */
 class HorizonSensorEngine(context: Context) : SensorEventListener {
 
@@ -32,15 +31,15 @@ class HorizonSensorEngine(context: Context) : SensorEventListener {
     val unwrappedRollRad: Float,
     val gyroZRadPerSec: Float,
     val pitchDeg: Float,
-    val eisShiftXUv: Float,
-    val eisShiftYUv: Float,
+    val eisPitchRad: Float,
+    val eisYawRad: Float,
   )
 
   data class CompensationFrame(
     val rollRad: Float,
-    val eisShiftXUv: Float,
-    val eisShiftYUv: Float,
-    val maxEisShiftUv: Float,
+    val eisPitchRad: Float,
+    val eisYawRad: Float,
+    val maxEisMarginUv: Float,
   )
 
   private val sensorManager =
@@ -68,26 +67,30 @@ class HorizonSensorEngine(context: Context) : SensorEventListener {
   private var writeIndex = 0
   private var sampleCount = 0
 
-  private var hasInitialized = false
+  private var hasInitializedRoll = false
+  private var hasInitializedQuat = false
   private var unwrappedRollRad = 0f
   private var smoothedRollRad = 0f
   private var latestPitchDeg = 0f
   private var latestGyroZ = 0f
   private var lastGyroTimestampNs = 0L
   private var lastUpdateNs = 0L
+  private var lastEisFilterNs = 0L
 
-  // 3-Axis EIS pitch/yaw high-pass tremor state (radians of residual shake)
-  private var eisYawAngleRad = 0f
-  private var eisPitchAngleRad = 0f
-  private var latestEisShiftXUv = 0f
-  private var latestEisShiftYUv = 0f
+  // SO(3) 3D orientation + One-Euro virtual gimbal state
+  private var rawQuat: Quat = Quat.IDENTITY
+  private var virtualQuat: Quat = Quat.IDENTITY
+  private val oneEuroFilter = QuaternionOneEuroFilter()
+  private var latestEisPitchRad = 0f
+  private var latestEisYawRad = 0f
 
   @Volatile private var displayRotationDegrees: Int = 0
   @Volatile private var horizonMode: HorizonMode = HorizonMode.LOCK_360
   @Volatile private var smoothingPreset: SmoothingPreset = SmoothingPreset.ACTION_FAST
-  @Volatile private var gyroLeadNs: Long = 16_000_000L
+  @Volatile private var gyroLeadNs: Long = 12_000_000L
   @Volatile private var smartEisEnabled: Boolean = true
-  @Volatile private var eisStrength: EisStrength = EisStrength.ACTION_MAX
+  @Volatile private var eisStrength: EisStrength = EisStrength.BALANCED
+  @Volatile private var activeHorizontalFovDeg: Float = 105f
   @Volatile private var mirrorCenterLockActive: Boolean = false
 
   private val sampleRateCounter = AtomicInteger(0)
@@ -108,22 +111,32 @@ class HorizonSensorEngine(context: Context) : SensorEventListener {
     smoothing: SmoothingPreset,
     gyroLeadMs: Float,
     smartEisEnabled: Boolean = true,
-    eisStrength: EisStrength = EisStrength.ACTION_MAX,
+    eisStrength: EisStrength = EisStrength.BALANCED,
+    activeHorizontalFovDeg: Float = 105f,
     mirrorCenterLockActive: Boolean = false,
   ) {
     this.displayRotationDegrees = displayRotationDeg
     this.horizonMode = mode
     this.smoothingPreset = smoothing
-    this.gyroLeadNs = (gyroLeadMs.coerceIn(0f, 40f) * 1_000_000f).toLong()
+    this.gyroLeadNs = (gyroLeadMs.coerceIn(0f, 35f) * 1_000_000f).toLong()
     this.smartEisEnabled = smartEisEnabled
     this.eisStrength = eisStrength
+    this.activeHorizontalFovDeg = activeHorizontalFovDeg.coerceIn(30f, 145f)
     this.mirrorCenterLockActive = mirrorCenterLockActive
+
+    // Update adaptive One-Euro cutoff; mirror center-lock tightens responsiveness slightly
+    val cutoffBoost = if (mirrorCenterLockActive) 1.15f else 1.0f
+    oneEuroFilter.updateParams(
+      minCutoffHz = eisStrength.minCutoffHz * cutoffBoost,
+      beta = eisStrength.beta,
+      dCutoffHz = eisStrength.dCutoffHz,
+    )
+
     if (!smartEisEnabled) {
       synchronized(lock) {
-        eisYawAngleRad = 0f
-        eisPitchAngleRad = 0f
-        latestEisShiftXUv = 0f
-        latestEisShiftYUv = 0f
+        latestEisPitchRad = 0f
+        latestEisYawRad = 0f
+        oneEuroFilter.reset(rawQuat)
       }
     }
   }
@@ -165,77 +178,30 @@ class HorizonSensorEngine(context: Context) : SensorEventListener {
   fun getTelemetry(): SensorTelemetry = latestTelemetry.get()
 
   /**
-   * Returns frame-synced 360-degree roll plus Smart 3-axis EIS pitch/yaw translation shifts
-   * interpolated at [frameTimestampNs].
+   * Returns frame-synced Horizon Roll (with ISP latency lead) + One-Euro smoothed 3D Pitch/Yaw
+   * EIS deltas (without noisy positive lead extrapolation) interpolated at [frameTimestampNs].
    */
   fun queryCompensatedFrame(frameTimestampNs: Long): CompensationFrame {
     val mode = horizonMode
     val eisEnabled = smartEisEnabled
     val strength = eisStrength
-    val maxMargin = if (eisEnabled) strength.maxShiftUv else 0f
+    val maxMargin = if (eisEnabled) strength.cropMarginUv else 0f
 
     if (mode == HorizonMode.OFF && !eisEnabled) {
       return CompensationFrame(0f, 0f, 0f, 0f)
     }
 
-    val targetTs = frameTimestampNs + gyroLeadNs
-
+    val rollTargetTs = frameTimestampNs + gyroLeadNs
     var rollRaw = 0f
-    var shiftX = 0f
-    var shiftY = 0f
+    var pitchOut = 0f
+    var yawOut = 0f
 
     synchronized(lock) {
-      if (sampleCount == 0) {
-        rollRaw = 0f
-        shiftX = 0f
-        shiftY = 0f
-      } else if (sampleCount == 1) {
-        val s = ringBuffer[(writeIndex - 1 + bufferSize) % bufferSize]!!
-        val dt = ((targetTs - s.timestampNs).coerceIn(-40_000_000L, 40_000_000L)) * 1e-9f
-        rollRaw = s.unwrappedRollRad + s.gyroZRadPerSec * dt
-        shiftX = s.eisShiftXUv
-        shiftY = s.eisShiftYUv
-      } else {
-        var newer: Sample? = null
-        var older: Sample? = null
-        for (i in 0 until sampleCount) {
-          val idx = (writeIndex - 1 - i + bufferSize) % bufferSize
-          val s = ringBuffer[idx] ?: break
-          if (s.timestampNs >= targetTs) {
-            newer = s
-          } else {
-            older = s
-            break
-          }
-        }
-        when {
-          older != null && newer != null && newer.timestampNs > older.timestampNs -> {
-            val t =
-              ((targetTs - older.timestampNs).toDouble() /
-                  (newer.timestampNs - older.timestampNs).toDouble())
-                .toFloat()
-                .coerceIn(0f, 1f)
-            rollRaw = older.unwrappedRollRad + t * (newer.unwrappedRollRad - older.unwrappedRollRad)
-            shiftX = older.eisShiftXUv + t * (newer.eisShiftXUv - older.eisShiftXUv)
-            shiftY = older.eisShiftYUv + t * (newer.eisShiftYUv - older.eisShiftYUv)
-          }
-          older != null -> {
-            val dt = ((targetTs - older.timestampNs).coerceIn(-35_000_000L, 35_000_000L)) * 1e-9f
-            rollRaw = older.unwrappedRollRad + older.gyroZRadPerSec * dt
-            shiftX = older.eisShiftXUv
-            shiftY = older.eisShiftYUv
-          }
-          newer != null -> {
-            rollRaw = newer.unwrappedRollRad
-            shiftX = newer.eisShiftXUv
-            shiftY = newer.eisShiftYUv
-          }
-          else -> {
-            rollRaw = unwrappedRollRad
-            shiftX = latestEisShiftXUv
-            shiftY = latestEisShiftYUv
-          }
-        }
+      rollRaw = queryInterpolatedRollLocked(rollTargetTs)
+      if (eisEnabled) {
+        val (p, y) = queryInterpolatedPitchYawLocked(frameTimestampNs)
+        pitchOut = p
+        yawOut = y
       }
     }
 
@@ -243,17 +209,89 @@ class HorizonSensorEngine(context: Context) : SensorEventListener {
     return if (eisEnabled) {
       CompensationFrame(
         rollRad = appliedRoll,
-        eisShiftXUv = shiftX.coerceIn(-maxMargin, maxMargin),
-        eisShiftYUv = shiftY.coerceIn(-maxMargin, maxMargin),
-        maxEisShiftUv = maxMargin,
+        eisPitchRad = pitchOut,
+        eisYawRad = yawOut,
+        maxEisMarginUv = maxMargin,
       )
     } else {
       CompensationFrame(
         rollRad = appliedRoll,
-        eisShiftXUv = 0f,
-        eisShiftYUv = 0f,
-        maxEisShiftUv = 0f,
+        eisPitchRad = 0f,
+        eisYawRad = 0f,
+        maxEisMarginUv = 0f,
       )
+    }
+  }
+
+  private fun queryInterpolatedRollLocked(targetTs: Long): Float {
+    if (sampleCount == 0) return 0f
+    if (sampleCount == 1) {
+      val s = ringBuffer[(writeIndex - 1 + bufferSize) % bufferSize]!!
+      val dt = ((targetTs - s.timestampNs).coerceIn(-35_000_000L, 35_000_000L)) * 1e-9f
+      return s.unwrappedRollRad + s.gyroZRadPerSec * dt
+    }
+    var newer: Sample? = null
+    var older: Sample? = null
+    for (i in 0 until sampleCount) {
+      val idx = (writeIndex - 1 - i + bufferSize) % bufferSize
+      val s = ringBuffer[idx] ?: break
+      if (s.timestampNs >= targetTs) {
+        newer = s
+      } else {
+        older = s
+        break
+      }
+    }
+    return when {
+      older != null && newer != null && newer.timestampNs > older.timestampNs -> {
+        val t =
+          ((targetTs - older.timestampNs).toDouble() /
+              (newer.timestampNs - older.timestampNs).toDouble())
+            .toFloat()
+            .coerceIn(0f, 1f)
+        older.unwrappedRollRad + t * (newer.unwrappedRollRad - older.unwrappedRollRad)
+      }
+      older != null -> {
+        val dt = ((targetTs - older.timestampNs).coerceIn(-30_000_000L, 30_000_000L)) * 1e-9f
+        older.unwrappedRollRad + older.gyroZRadPerSec * dt
+      }
+      newer != null -> newer.unwrappedRollRad
+      else -> unwrappedRollRad
+    }
+  }
+
+  private fun queryInterpolatedPitchYawLocked(targetTs: Long): Pair<Float, Float> {
+    if (sampleCount == 0) return 0f to 0f
+    if (sampleCount == 1) {
+      val s = ringBuffer[(writeIndex - 1 + bufferSize) % bufferSize]!!
+      return s.eisPitchRad to s.eisYawRad
+    }
+    var newer: Sample? = null
+    var older: Sample? = null
+    for (i in 0 until sampleCount) {
+      val idx = (writeIndex - 1 - i + bufferSize) % bufferSize
+      val s = ringBuffer[idx] ?: break
+      if (s.timestampNs >= targetTs) {
+        newer = s
+      } else {
+        older = s
+        break
+      }
+    }
+    return when {
+      older != null && newer != null && newer.timestampNs > older.timestampNs -> {
+        val t =
+          ((targetTs - older.timestampNs).toDouble() /
+              (newer.timestampNs - older.timestampNs).toDouble())
+            .toFloat()
+            .coerceIn(0f, 1f)
+        val p = older.eisPitchRad + t * (newer.eisPitchRad - older.eisPitchRad)
+        val y = older.eisYawRad + t * (newer.eisYawRad - older.eisYawRad)
+        p to y
+      }
+      older != null -> older.eisPitchRad to older.eisYawRad
+      newer != null -> newer.eisPitchRad to newer.eisYawRad
+      else -> latestEisPitchRad to latestEisYawRad
     }
   }
 
@@ -265,50 +303,33 @@ class HorizonSensorEngine(context: Context) : SensorEventListener {
     when (event.sensor.type) {
       Sensor.TYPE_GYROSCOPE_UNCALIBRATED,
       Sensor.TYPE_GYROSCOPE -> {
-        val gx = event.values[0]
-        val gy = event.values[1]
-        val gz = event.values[2]
-        // Rear optical Z-axis rotation is inverted wrt Android +Z out-of-screen gyro
+        val gx = if (abs(event.values[0]) > 0.003f) event.values[0] else 0f
+        val gy = if (abs(event.values[1]) > 0.003f) event.values[1] else 0f
+        val gz = if (abs(event.values[2]) > 0.003f) event.values[2] else 0f
         val opticalGyroZ = -gz
 
         synchronized(lock) {
-          if (lastGyroTimestampNs != 0L && hasInitialized) {
-            val dt = ((nowNs - lastGyroTimestampNs).coerceIn(0L, 50_000_000L)) * 1e-9f
-            unwrappedRollRad += opticalGyroZ * dt
-
-            if (smartEisEnabled) {
-              val strength = eisStrength
-              // Adaptive pan washout: deliberate fast pans (> 1.15 rad/s) wash out quicker so frame doesn't slam margins;
-              // Mirror Center Lock adds stronger recentering damping to hold phone dead-center in reflection.
-              val motionSpeed = hypot(gx.toDouble(), gy.toDouble()).toFloat()
-              val panFactor = if (motionSpeed > 1.15f) 0.45f else 1.0f
-              val mirrorFactor = if (mirrorCenterLockActive) 0.55f else 1.0f
-              val tau = (strength.washoutTauSec * panFactor * mirrorFactor).coerceAtLeast(0.08f)
-              val decay = exp((-dt / tau).toDouble()).toFloat()
-
-              val filteredGx = if (abs(gx) > 0.004f) gx else 0f
-              val filteredGy = if (abs(gy) > 0.004f) gy else 0f
-
-              eisPitchAngleRad = eisPitchAngleRad * decay + filteredGx * dt
-              eisYawAngleRad = eisYawAngleRad * decay + filteredGy * dt
-
-              val maxShift = strength.maxShiftUv
-              val gain = strength.gainUvPerRad
-              latestEisShiftXUv = HorizonMath.softClampShift(eisYawAngleRad * gain, maxShift)
-              latestEisShiftYUv = HorizonMath.softClampShift(-eisPitchAngleRad * gain, maxShift)
-            } else {
-              eisPitchAngleRad = 0f
-              eisYawAngleRad = 0f
-              latestEisShiftXUv = 0f
-              latestEisShiftYUv = 0f
+          if (lastGyroTimestampNs != 0L) {
+            val dt = ((nowNs - lastGyroTimestampNs).coerceIn(0L, 40_000_000L)) * 1e-9f
+            if (hasInitializedRoll) {
+              unwrappedRollRad += opticalGyroZ * dt
+            }
+            if (hasInitializedQuat) {
+              rawQuat = Quat.integrateGyro(rawQuat, gx, gy, gz, dt)
+              updateVirtualGimbalAndEisLocked(nowNs)
+            } else if (!hasRotationVector) {
+              hasInitializedQuat = true
+              rawQuat = Quat.IDENTITY
+              virtualQuat = Quat.IDENTITY
+              lastEisFilterNs = nowNs
             }
           }
           latestGyroZ = opticalGyroZ
           lastGyroTimestampNs = nowNs
 
           if (!hasRotationVector) {
-            if (!hasInitialized) {
-              hasInitialized = true
+            if (!hasInitializedRoll) {
+              hasInitializedRoll = true
               unwrappedRollRad = 0f
               smoothedRollRad = 0f
             }
@@ -317,8 +338,8 @@ class HorizonSensorEngine(context: Context) : SensorEventListener {
               unwrappedRollRad,
               opticalGyroZ,
               0f,
-              latestEisShiftXUv,
-              latestEisShiftYUv,
+              latestEisPitchRad,
+              latestEisYawRad,
             )
           }
         }
@@ -332,20 +353,32 @@ class HorizonSensorEngine(context: Context) : SensorEventListener {
             displayRotationDegrees,
           )
         val planarMag = hypot(rotationMatrix[6].toDouble(), rotationMatrix[7].toDouble()).toFloat()
+        val rvQuat = Quat.fromRotationVector(event.values)
 
-        val shiftXSnapshot: Float
-        val shiftYSnapshot: Float
+        val pitchRadSnapshot: Float
+        val yawRadSnapshot: Float
         synchronized(lock) {
-          if (!hasInitialized) {
-            hasInitialized = true
+          if (!hasInitializedRoll) {
+            hasInitializedRoll = true
             unwrappedRollRad = wrappedRoll
             smoothedRollRad = wrappedRoll
           } else {
             val unwrappedTarget = HorizonMath.unwrapAngle(unwrappedRollRad, wrappedRoll)
-            // Near zenith/nadir (phone pointing straight up/down), trust gyro over atan2
             val gravityTrust = ((planarMag - 0.08f) / 0.25f).coerceIn(0.02f, 1.0f)
             unwrappedRollRad += gravityTrust * (unwrappedTarget - unwrappedRollRad)
           }
+
+          if (!hasInitializedQuat) {
+            hasInitializedQuat = true
+            rawQuat = rvQuat
+            virtualQuat = rvQuat
+            oneEuroFilter.reset(rvQuat)
+            lastEisFilterNs = nowNs
+          } else {
+            // Complementary drift lock: trust high-rate gyro for short intervals while anchoring cleanly to RotationVector
+            rawQuat = Quat.slerp(rawQuat, rvQuat, 0.35f)
+          }
+          updateVirtualGimbalAndEisLocked(nowNs)
 
           val dtSec =
             if (lastUpdateNs == 0L) 0.005f
@@ -364,15 +397,15 @@ class HorizonSensorEngine(context: Context) : SensorEventListener {
           smoothedRollRad += preset.followAlpha * clampedDiff
           latestPitchDeg = pitchDeg
 
-          shiftXSnapshot = latestEisShiftXUv
-          shiftYSnapshot = latestEisShiftYUv
+          pitchRadSnapshot = latestEisPitchRad
+          yawRadSnapshot = latestEisYawRad
           recordSampleLocked(
             nowNs,
             smoothedRollRad,
             latestGyroZ,
             pitchDeg,
-            shiftXSnapshot,
-            shiftYSnapshot,
+            pitchRadSnapshot,
+            yawRadSnapshot,
           )
         }
 
@@ -395,12 +428,17 @@ class HorizonSensorEngine(context: Context) : SensorEventListener {
             )
             .toFloat()
 
-        val maxUv = eisStrength.maxShiftUv.coerceAtLeast(0.001f)
+        val (maxPitchBudget, maxYawBudget) =
+          HorizonMath.maxEisAngleForMarginRad(
+            horizontalFovDeg = activeHorizontalFovDeg,
+            eisMarginUv = eisStrength.cropMarginUv,
+          )
+        val pitchFrac =
+          if (maxPitchBudget > 1e-4f) abs(pitchRadSnapshot) / maxPitchBudget else 0f
+        val yawFrac = if (maxYawBudget > 1e-4f) abs(yawRadSnapshot) / maxYawBudget else 0f
         val eisLoad =
           if (smartEisEnabled) {
-            ((hypot(shiftXSnapshot.toDouble(), shiftYSnapshot.toDouble()) / maxUv) * 100.0)
-              .toInt()
-              .coerceIn(0, 100)
+            (hypot(pitchFrac.toDouble(), yawFrac.toDouble()) * 100.0).toInt().coerceIn(0, 100)
           } else {
             0
           }
@@ -414,8 +452,10 @@ class HorizonSensorEngine(context: Context) : SensorEventListener {
             pitchDeg = pitchDeg,
             angularVelocityDegPerSec = spinDegPerSec,
             cropScale = latestTelemetry.get().cropScale,
-            eisShiftXUv = shiftXSnapshot,
-            eisShiftYUv = shiftYSnapshot,
+            eisPitchDeg = Math.toDegrees(pitchRadSnapshot.toDouble()).toFloat(),
+            eisYawDeg = Math.toDegrees(yawRadSnapshot.toDouble()).toFloat(),
+            eisShiftXUv = -(yawRadSnapshot / maxYawBudget.coerceAtLeast(0.01f)) * eisStrength.cropMarginUv,
+            eisShiftYUv = -(pitchRadSnapshot / maxPitchBudget.coerceAtLeast(0.01f)) * eisStrength.cropMarginUv,
             eisLoadPercent = eisLoad,
             isCenterAligned = centered,
             sensorRateHz = measuredHz,
@@ -427,16 +467,40 @@ class HorizonSensorEngine(context: Context) : SensorEventListener {
     }
   }
 
+  private fun updateVirtualGimbalAndEisLocked(nowNs: Long) {
+    if (!smartEisEnabled) {
+      latestEisPitchRad = 0f
+      latestEisYawRad = 0f
+      lastEisFilterNs = nowNs
+      return
+    }
+    val dt =
+      if (lastEisFilterNs == 0L) 0.0025f
+      else ((nowNs - lastEisFilterNs).coerceIn(100_000L, 40_000_000L)) * 1e-9f
+    lastEisFilterNs = nowNs
+
+    virtualQuat = oneEuroFilter.filter(rawQuat, dt)
+    val (rx, ry, _) = HorizonMath.extractBodyAxisAngleDelta(virtualQuat, rawQuat)
+
+    val (maxPitchRad, maxYawRad) =
+      HorizonMath.maxEisAngleForMarginRad(
+        horizontalFovDeg = activeHorizontalFovDeg,
+        eisMarginUv = eisStrength.cropMarginUv,
+      )
+    latestEisPitchRad = HorizonMath.softClampShift(rx, maxPitchRad)
+    latestEisYawRad = HorizonMath.softClampShift(ry, maxYawRad)
+  }
+
   private fun recordSampleLocked(
     timestampNs: Long,
     rollRad: Float,
     gyroZ: Float,
     pitchDeg: Float,
-    eisShiftXUv: Float,
-    eisShiftYUv: Float,
+    eisPitchRad: Float,
+    eisYawRad: Float,
   ) {
     ringBuffer[writeIndex] =
-      Sample(timestampNs, rollRad, gyroZ, pitchDeg, eisShiftXUv, eisShiftYUv)
+      Sample(timestampNs, rollRad, gyroZ, pitchDeg, eisPitchRad, eisYawRad)
     writeIndex = (writeIndex + 1) % bufferSize
     if (sampleCount < bufferSize) sampleCount++
   }

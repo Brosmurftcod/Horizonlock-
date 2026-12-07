@@ -342,6 +342,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
   private fun syncProcessorConfig() {
     val s = _uiState.value
     val mirrorLockActive = s.mirrorFlip && s.mirrorCenterLock
+    val lensFovDeg = s.selectedLens?.horizontalFovDeg ?: 105f
     sensorEngine.updateConfig(
       displayRotationDeg = displayRotationDegrees,
       mode = s.horizonMode,
@@ -349,6 +350,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
       gyroLeadMs = s.gyroLeadMs,
       smartEisEnabled = s.smartEisEnabled,
       eisStrength = s.eisStrength,
+      activeHorizontalFovDeg = lensFovDeg,
       mirrorCenterLockActive = mirrorLockActive,
     )
     surfaceProcessor.updateProcessingOptions(
@@ -357,6 +359,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
       smartEisEnabled = s.smartEisEnabled,
       mirrorFlip = s.mirrorFlip,
       isFrontCamera = s.selectedLens?.isFront == true,
+      horizontalFovDeg = lensFovDeg,
     )
   }
 

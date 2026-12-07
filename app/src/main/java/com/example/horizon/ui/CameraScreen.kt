@@ -22,9 +22,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -178,57 +181,76 @@ fun CameraScreen(viewModel: CameraViewModel) {
   Box(
     modifier = Modifier.fillMaxSize().background(ObsidianBg),
   ) {
-    // Full-bleed hardware GPU-stabilized CameraX PreviewView
-    AndroidView(
-      factory = { ctx ->
-        PreviewView(ctx).apply {
-          implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-          scaleType = PreviewView.ScaleType.FILL_CENTER
-          var hasBoundOnce = false
-          addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
-            if (!hasBoundOnce && right - left > 0 && bottom - top > 0) {
-              hasBoundOnce = true
-              display?.let { viewModel.updateDisplayRotation(it.rotation) }
-              viewModel.bindPreview(lifecycleOwner, surfaceProvider, viewPort)
-            }
-          }
-          previewViewRef = this
-        }
-      },
-      update = { pv ->
-        pv.display?.let { viewModel.updateDisplayRotation(it.rotation) }
-      },
-      modifier =
-        Modifier.fillMaxSize().pointerInput(Unit) {
-          detectTapGestures { offset ->
-            val pv = previewViewRef ?: return@detectTapGestures
-            focusTapOffset = offset
-            val point = pv.meteringPointFactory.createPoint(offset.x, offset.y)
-            viewModel.tapToFocus(point)
-          }
-        },
-    )
-
-    // Smooth blackout scrim while closing previous physical lens hardware during switch
-    AnimatedVisibility(
-      visible = state.isSwitchingLens,
-      enter = fadeIn(),
-      exit = fadeOut(),
+    // True 9:16 Vertical Action-Cam Viewport matching Preview + Recorded MP4 1:1
+    BoxWithConstraints(
+      modifier = Modifier.fillMaxSize(),
+      contentAlignment = Alignment.Center,
     ) {
-      Box(modifier = Modifier.fillMaxSize().background(ObsidianBg.copy(alpha = 0.85f)))
-    }
+      val viewportModifier =
+        if (maxWidth / maxHeight.coerceAtLeast(1.dp) > 9f / 16f) {
+          Modifier.fillMaxHeight().aspectRatio(9f / 16f)
+        } else {
+          Modifier.fillMaxWidth().aspectRatio(9f / 16f)
+        }
 
-    // Precision Horizon Lock, Mirror Center-Lock & 3-Axis Gyro HUD Overlay
-    HorizonHudOverlay(
-      telemetry = state.telemetry,
-      horizonMode = state.horizonMode,
-      showRuleOfThirds = state.showRuleOfThirds,
-      showHorizonHud = state.showHorizonHud,
-      mirrorFlip = state.mirrorFlip,
-      mirrorCenterLock = state.mirrorCenterLock,
-      smartEisEnabled = state.smartEisEnabled,
-      focusTapOffset = focusTapOffset,
-    )
+      Box(
+        modifier =
+          viewportModifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color.Black),
+      ) {
+        AndroidView(
+          factory = { ctx ->
+            PreviewView(ctx).apply {
+              implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+              scaleType = PreviewView.ScaleType.FILL_CENTER
+              var hasBoundOnce = false
+              addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+                if (!hasBoundOnce && right - left > 0 && bottom - top > 0) {
+                  hasBoundOnce = true
+                  display?.let { viewModel.updateDisplayRotation(it.rotation) }
+                  viewModel.bindPreview(lifecycleOwner, surfaceProvider, viewPort)
+                }
+              }
+              previewViewRef = this
+            }
+          },
+          update = { pv ->
+            pv.display?.let { viewModel.updateDisplayRotation(it.rotation) }
+          },
+          modifier =
+            Modifier.fillMaxSize().pointerInput(Unit) {
+              detectTapGestures { offset ->
+                val pv = previewViewRef ?: return@detectTapGestures
+                focusTapOffset = offset
+                val point = pv.meteringPointFactory.createPoint(offset.x, offset.y)
+                viewModel.tapToFocus(point)
+              }
+            },
+        )
+
+        // Smooth blackout scrim while closing previous physical lens hardware during switch
+        AnimatedVisibility(
+          visible = state.isSwitchingLens,
+          enter = fadeIn(),
+          exit = fadeOut(),
+        ) {
+          Box(modifier = Modifier.fillMaxSize().background(ObsidianBg.copy(alpha = 0.85f)))
+        }
+
+        // Precision Horizon Lock, Mirror Center-Lock & 3-Axis Homography HUD Overlay
+        HorizonHudOverlay(
+          telemetry = state.telemetry,
+          horizonMode = state.horizonMode,
+          showRuleOfThirds = state.showRuleOfThirds,
+          showHorizonHud = state.showHorizonHud,
+          mirrorFlip = state.mirrorFlip,
+          mirrorCenterLock = state.mirrorCenterLock,
+          smartEisEnabled = state.smartEisEnabled,
+          focusTapOffset = focusTapOffset,
+        )
+      }
+    }
 
     // Top Telemetry Scrim & Action Controls
     TopTelemetryBar(
@@ -370,9 +392,9 @@ private fun TopTelemetryBar(
         Text(
           text =
             if (state.isRecording) {
-              "REC ${formatDuration(state.recordingDurationMs)}"
+              "REC ${formatDuration(state.recordingDurationMs)} • 9:16"
             } else {
-              "${state.qualityOption.shortLabel} • ${state.activeFrameRate.takeIf { it > 0 } ?: state.fpsOption.fps}FPS • ${state.telemetry.sensorRateHz}Hz"
+              "9:16 • ${state.qualityOption.shortLabel} • ${state.activeFrameRate.takeIf { it > 0 } ?: state.fpsOption.fps}FPS"
             },
           style = MaterialTheme.typography.labelMedium,
           color = InkPrimary,
@@ -466,8 +488,11 @@ private fun TopTelemetryBar(
         ) {
           Text(
             text =
-              if (state.smartEisEnabled) "EIS ${state.eisStrength.shortLabel}"
-              else "EIS OFF",
+              if (state.smartEisEnabled) {
+                String.format(Locale.US, "3D EIS %.2fx", state.telemetry.cropScale)
+              } else {
+                String.format(Locale.US, "EIS OFF %.2fx", state.telemetry.cropScale)
+              },
             style = MaterialTheme.typography.labelSmall,
             color = if (state.smartEisEnabled) EmeraldLock else InkSecondary,
             fontWeight = FontWeight.Bold,

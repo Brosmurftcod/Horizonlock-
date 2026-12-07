@@ -11,11 +11,14 @@ import android.os.Build
 import android.provider.MediaStore
 import android.util.Log
 import android.util.Range
+import android.util.Rational
 import android.util.Size
+import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraFilter
 import androidx.camera.core.CameraInfo
@@ -24,6 +27,8 @@ import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.ViewPort
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.MediaStoreOutputOptions
@@ -283,7 +288,16 @@ class CameraEngine(
         VideoQualityOption.FHD_1080 -> Quality.FHD
       }
     val resolvedSize =
-      if (desiredQuality == Quality.UHD) Size(3840, 2160) else Size(1920, 1080)
+      if (desiredQuality == Quality.UHD) Size(2160, 3840) else Size(1080, 1920)
+    val portraitResSelector =
+      ResolutionSelector.Builder()
+        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+        .build()
+    val effectiveViewPort =
+      viewPort
+        ?: ViewPort.Builder(Rational(9, 16), Surface.ROTATION_0)
+          .setScaleType(ViewPort.FILL_CENTER)
+          .build()
 
     data class BindAttempt(
       val useGpuEffect: Boolean,
@@ -311,7 +325,10 @@ class CameraEngine(
           provider.unbindAll()
         }
 
-        val previewBuilder = Preview.Builder()
+        val previewBuilder =
+          Preview.Builder()
+            .setResolutionSelector(portraitResSelector)
+            .setTargetRotation(Surface.ROTATION_0)
         if (attempt.useCamera2Tuning) {
           applyCamera2Tuning(previewBuilder, bestFpsRange, disableSystemEis)
         }
@@ -324,8 +341,13 @@ class CameraEngine(
             FallbackStrategy.higherQualityOrLowerThan(Quality.FHD),
           )
 
-        val recorder = Recorder.Builder().setQualitySelector(qualitySelector).build()
-        val videoBuilder = VideoCapture.Builder(recorder)
+        val recorder =
+          Recorder.Builder()
+            .setQualitySelector(qualitySelector)
+            .setAspectRatio(AspectRatio.RATIO_16_9)
+            .build()
+        val videoBuilder =
+          VideoCapture.Builder(recorder).setTargetRotation(Surface.ROTATION_0)
         if (attempt.useCamera2Tuning) {
           applyCamera2Tuning(videoBuilder, bestFpsRange, disableSystemEis)
         }
@@ -349,9 +371,7 @@ class CameraEngine(
           }
         }
 
-        if (viewPort != null) {
-          useCaseGroupBuilder.setViewPort(viewPort)
-        }
+        useCaseGroupBuilder.setViewPort(effectiveViewPort)
 
         val camera =
           provider.bindToLifecycle(
