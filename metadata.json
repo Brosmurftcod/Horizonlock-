@@ -1,0 +1,6 @@
+{
+  "name": "HorizonCam",
+  "description": "Action-cam grade 360-degree GPU & IMU horizon lock camera optimized for Xiaomi 14 ultra-wide video capture.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
