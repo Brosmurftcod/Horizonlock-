@@ -61,6 +61,7 @@ fun SettingsSheet(
   onToggleMirrorCenterLock: () -> Unit,
   onToggleStrictLensIsolation: () -> Unit,
   onToggleAntiGhost: () -> Unit,
+  onToggleAiStabilize: () -> Unit,
   onGyroLeadChange: (Float) -> Unit,
   onQualitySelected: (VideoQualityOption) -> Unit,
   onFpsSelected: (TargetFpsOption) -> Unit,
@@ -172,6 +173,15 @@ fun SettingsSheet(
         enabled = !state.isRecording,
         testTag = "toggle_anti_ghost",
         onToggle = onToggleAntiGhost,
+      )
+
+      ToggleSettingRow(
+        title = "Post-Capture AI Stabilizer (Google Photos Style)",
+        subtitle = "Analyzes optical flow + zero-phase lookahead path immediately after stopping video to render cinema stability.",
+        checked = state.aiPostStabilizeEnabled,
+        enabled = !state.isRecording && !state.aiStabilization.isActive,
+        testTag = "toggle_ai_post_stabilize",
+        onToggle = onToggleAiStabilize,
       )
 
       // Gyro Lead Prediction Slider
@@ -329,6 +339,10 @@ fun SettingsSheet(
         DiagnosticLine(
           "ISP Anti-Ghost",
           if (state.antiGhostEnabled) "ON (Fast Shutter + No TNR)" else "OFF (Bright Low-Light AE)",
+        )
+        DiagnosticLine(
+          "Post AI Engine",
+          if (state.aiPostStabilizeEnabled) "AUTO ON STOP (IRLS Flow + Zero-Phase)" else "OFF",
         )
       }
 

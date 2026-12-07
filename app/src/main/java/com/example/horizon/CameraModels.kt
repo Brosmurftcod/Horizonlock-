@@ -103,11 +103,26 @@ data class SensorTelemetry(
   val hasRotationVector: Boolean = false,
 )
 
+enum class AiStabilizePhase(val label: String) {
+  IDLE(""),
+  ANALYZING_MOTION("AI Analyzing Optical Flow..."),
+  SOLVING_PATH("Solving Zero-Phase Cinema Path..."),
+  RENDERING_VIDEO("Rendering AI Stabilized Video..."),
+}
+
+data class AiStabilizationProgress(
+  val isActive: Boolean = false,
+  val phase: AiStabilizePhase = AiStabilizePhase.IDLE,
+  val progress: Float = 0f,
+  val clipName: String = "",
+)
+
 data class RecordedClip(
   val uri: Uri,
   val displayName: String,
   val durationMs: Long,
   val timestampMs: Long,
+  val isAiStabilized: Boolean = displayName.startsWith("HORIZON_AI_"),
 )
 
 data class CameraUiState(
@@ -120,6 +135,7 @@ data class CameraUiState(
   val smartEisEnabled: Boolean = true,
   val eisStrength: EisStrength = EisStrength.BALANCED,
   val antiGhostEnabled: Boolean = true,
+  val aiPostStabilizeEnabled: Boolean = true,
   val mirrorCenterLock: Boolean = true,
   val strictLensIsolation: Boolean = true,
   val qualityOption: VideoQualityOption = VideoQualityOption.FHD_1080,
@@ -143,6 +159,7 @@ data class CameraUiState(
   val activeResolution: Size = Size(1080, 1920),
   val telemetry: SensorTelemetry = SensorTelemetry(),
   val recentClips: List<RecordedClip> = emptyList(),
+  val aiStabilization: AiStabilizationProgress = AiStabilizationProgress(),
   val previewClip: RecordedClip? = null,
   val showSettingsSheet: Boolean = false,
   val showGallerySheet: Boolean = false,

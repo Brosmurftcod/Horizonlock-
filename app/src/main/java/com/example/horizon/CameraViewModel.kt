@@ -8,6 +8,7 @@ import androidx.camera.core.ViewPort
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,12 +17,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
 
   private val sensorEngine = HorizonSensorEngine(application)
   private val surfaceProcessor = HorizonSurfaceProcessor(sensorEngine)
   private val cameraEngine = CameraEngine(application, surfaceProcessor)
+  private val aiStabilizer = AiVideoStabilizer(application)
 
   private val _uiState = MutableStateFlow(CameraUiState())
   val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
@@ -32,6 +36,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
   private var lastLifecycleOwner: LifecycleOwner? = null
   private var hasAudioPermission = false
   private var lensSwitchJob: Job? = null
+  private var aiJob: Job? = null
+  private val aiCancelFlag = AtomicBoolean(false)
 
   init {
     sensorEngine.start()
@@ -246,6 +252,31 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     rebindIfPossible()
   }
 
+  fun toggleAiPostStabilize() {
+    if (_uiState.value.isRecording || _uiState.value.aiStabilization.isActive) return
+    val next = !_uiState.value.aiPostStabilizeEnabled
+    _uiState.update {
+      it.copy(
+        aiPostStabilizeEnabled = next,
+        statusBanner =
+          if (next) "Post-Capture AI Stabilize ON (Auto after stop)"
+          else "Post-Capture AI Stabilize OFF",
+      )
+    }
+  }
+
+  fun cancelAiStabilization() {
+    aiCancelFlag.set(true)
+    aiJob?.cancel()
+    aiJob = null
+    _uiState.update {
+      it.copy(
+        aiStabilization = AiStabilizationProgress(),
+        statusBanner = "Cancelled AI stabilization (kept original clip)",
+      )
+    }
+  }
+
   fun setGyroLeadMs(ms: Float) {
     _uiState.update { it.copy(gyroLeadMs = ms) }
     syncProcessorConfig()
@@ -303,9 +334,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
       cameraEngine.stopRecording()
       return
     }
+    if (_uiState.value.aiStabilization.isActive) return
+
     cameraEngine.startRecording(
       hasAudioPermission = hasAudioPermission,
       onStarted = {
+        sensorEngine.startSessionRecordingLog()
         _uiState.update {
           it.copy(isRecording = true, recordingDurationMs = 0L, statusBanner = null)
         }
@@ -314,22 +348,96 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(recordingDurationMs = ms) }
       },
       onFinalized = { clip ->
-        _uiState.update { state ->
-          val updated = if (clip != null) listOf(clip) + state.recentClips else state.recentClips
-          state.copy(
-            isRecording = false,
-            recordingDurationMs = 0L,
-            recentClips = updated,
-            statusBanner = clip?.let { "Saved ${it.displayName}" },
-          )
+        val imuSession = sensorEngine.stopSessionRecordingLog()
+        if (clip != null && _uiState.value.aiPostStabilizeEnabled) {
+          _uiState.update {
+            it.copy(
+              isRecording = false,
+              recordingDurationMs = 0L,
+            )
+          }
+          startPostRecordingAiStabilization(clip, imuSession)
+        } else {
+          _uiState.update { state ->
+            val updated = if (clip != null) listOf(clip) + state.recentClips else state.recentClips
+            state.copy(
+              isRecording = false,
+              recordingDurationMs = 0L,
+              recentClips = updated,
+              statusBanner = clip?.let { "Saved ${it.displayName}" },
+            )
+          }
         }
       },
       onError = { msg ->
+        sensorEngine.stopSessionRecordingLog()
         _uiState.update {
           it.copy(isRecording = false, recordingDurationMs = 0L, statusBanner = msg)
         }
       },
     )
+  }
+
+  private fun startPostRecordingAiStabilization(
+    rawClip: RecordedClip,
+    imuSession: List<RecordingImuSample>,
+  ) {
+    aiJob?.cancel()
+    aiCancelFlag.set(false)
+    _uiState.update {
+      it.copy(
+        aiStabilization =
+          AiStabilizationProgress(
+            isActive = true,
+            phase = AiStabilizePhase.ANALYZING_MOTION,
+            progress = 0.02f,
+            clipName = rawClip.displayName,
+          )
+      )
+    }
+
+    aiJob =
+      viewModelScope.launch {
+        val stabilizedClip =
+          withContext(Dispatchers.Default) {
+            aiStabilizer.stabilizeClip(
+              rawClip = rawClip,
+              imuLog = imuSession,
+              cancelled = aiCancelFlag,
+            ) { phase, fraction ->
+              _uiState.update { state ->
+                if (!state.aiStabilization.isActive) state
+                else {
+                  state.copy(
+                    aiStabilization =
+                      state.aiStabilization.copy(phase = phase, progress = fraction)
+                  )
+                }
+              }
+            }
+          }
+
+        val finalClip = stabilizedClip ?: rawClip
+        val updatedClips =
+          withContext(Dispatchers.IO) {
+            val queried = cameraEngine.querySavedClips()
+            if (queried.any { it.uri == finalClip.uri }) queried
+            else listOf(finalClip) + queried
+          }
+
+        _uiState.update { state ->
+          state.copy(
+            recentClips = updatedClips,
+            aiStabilization = AiStabilizationProgress(),
+            statusBanner =
+              when {
+                stabilizedClip != null -> "AI Stabilized Saved: ${stabilizedClip.displayName}"
+                aiCancelFlag.get() -> "Kept original clip: ${rawClip.displayName}"
+                else -> "Saved ${rawClip.displayName}"
+              },
+          )
+        }
+      }
   }
 
   fun setShowSettingsSheet(show: Boolean) {
@@ -374,6 +482,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
   override fun onCleared() {
     super.onCleared()
+    aiCancelFlag.set(true)
+    aiJob?.cancel()
     lensSwitchJob?.cancel()
     sensorEngine.stop()
     cameraEngine.release()

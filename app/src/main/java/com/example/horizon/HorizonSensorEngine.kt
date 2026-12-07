@@ -106,6 +106,25 @@ class HorizonSensorEngine(context: Context) : SensorEventListener {
       )
     )
 
+  private var isRecordingSessionLog = false
+  private var sessionStartNs = 0L
+  private val sessionImuLog = mutableListOf<RecordingImuSample>()
+
+  fun startSessionRecordingLog() {
+    synchronized(lock) {
+      sessionImuLog.clear()
+      sessionStartNs = 0L
+      isRecordingSessionLog = true
+    }
+  }
+
+  fun stopSessionRecordingLog(): List<RecordingImuSample> {
+    synchronized(lock) {
+      isRecordingSessionLog = false
+      return sessionImuLog.toList().also { sessionImuLog.clear() }
+    }
+  }
+
   fun updateConfig(
     displayRotationDeg: Int,
     mode: HorizonMode,
@@ -343,6 +362,20 @@ class HorizonSensorEngine(context: Context) : SensorEventListener {
               latestEisPitchRad,
               latestEisYawRad,
             )
+          }
+          if (isRecordingSessionLog) {
+            if (sessionStartNs == 0L) sessionStartNs = nowNs
+            if (sessionImuLog.size < 45_000) {
+              sessionImuLog.add(
+                RecordingImuSample(
+                  elapsedNs = nowNs - sessionStartNs,
+                  unwrappedRollRad = unwrappedRollRad,
+                  gyroX = gx,
+                  gyroY = gy,
+                  gyroZ = gz,
+                )
+              )
+            }
           }
         }
         trackSampleRateAndTelemetry(nowNs)

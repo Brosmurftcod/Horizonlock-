@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
@@ -52,6 +53,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -96,6 +98,7 @@ import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.RecordRed
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
 @Composable
@@ -258,13 +261,14 @@ fun CameraScreen(viewModel: CameraViewModel) {
       onToggleMirror = viewModel::toggleMirrorFlip,
       onToggleSmartEis = viewModel::toggleSmartEis,
       onToggleAntiGhost = viewModel::toggleAntiGhost,
+      onToggleAiStabilize = viewModel::toggleAiPostStabilize,
       onToggleHud = viewModel::toggleHorizonHud,
       onToggleTorch = viewModel::toggleTorch,
       onOpenSettings = { viewModel.setShowSettingsSheet(true) },
       modifier = Modifier.align(Alignment.TopCenter),
     )
 
-    // Floating status banner (e.g. "Saved HORIZON_...mp4")
+    // Floating status banner (e.g. "AI Stabilized Saved: HORIZON_AI_...mp4")
     AnimatedVisibility(
       visible = state.statusBanner != null || state.cameraError != null,
       enter = fadeIn(),
@@ -272,7 +276,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
       modifier =
         Modifier.align(Alignment.TopCenter)
           .statusBarsPadding()
-          .padding(top = 74.dp, start = 20.dp, end = 20.dp),
+          .padding(top = 84.dp, start = 20.dp, end = 20.dp),
     ) {
       val msg = state.cameraError ?: state.statusBanner ?: ""
       val isErr = state.cameraError != null
@@ -289,6 +293,23 @@ fun CameraScreen(viewModel: CameraViewModel) {
           color = InkPrimary,
         )
       }
+    }
+
+    // Immediate Post-Recording AI Stabilization Progress Overlay
+    AnimatedVisibility(
+      visible = state.aiStabilization.isActive,
+      enter = fadeIn(),
+      exit = fadeOut(),
+      modifier =
+        Modifier.align(Alignment.BottomCenter)
+          .navigationBarsPadding()
+          .padding(bottom = 228.dp, start = 18.dp, end = 18.dp),
+    ) {
+      AiStabilizingBanner(
+        phaseLabel = state.aiStabilization.phase.label,
+        progress = state.aiStabilization.progress,
+        onCancel = viewModel::cancelAiStabilization,
+      )
     }
 
     // Bottom Action-Cam Control Deck
@@ -312,6 +333,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
         onToggleMirrorCenterLock = viewModel::toggleMirrorCenterLock,
         onToggleStrictLensIsolation = viewModel::toggleStrictLensIsolation,
         onToggleAntiGhost = viewModel::toggleAntiGhost,
+        onToggleAiStabilize = viewModel::toggleAiPostStabilize,
         onGyroLeadChange = viewModel::setGyroLeadMs,
         onQualitySelected = viewModel::setQualityOption,
         onFpsSelected = viewModel::setFpsOption,
@@ -344,6 +366,7 @@ private fun TopTelemetryBar(
   onToggleMirror: () -> Unit,
   onToggleSmartEis: () -> Unit,
   onToggleAntiGhost: () -> Unit,
+  onToggleAiStabilize: () -> Unit,
   onToggleHud: () -> Unit,
   onToggleTorch: () -> Unit,
   onOpenSettings: () -> Unit,
@@ -469,9 +492,34 @@ private fun TopTelemetryBar(
         color = CyanTelemetry,
       )
       Row(
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
+        Box(
+          modifier =
+            Modifier.clip(RoundedCornerShape(10.dp))
+              .background(
+                if (state.aiPostStabilizeEnabled) CyanTelemetry.copy(alpha = 0.22f)
+                else CockpitSurface.copy(alpha = 0.65f)
+              )
+              .border(
+                1.dp,
+                if (state.aiPostStabilizeEnabled) CyanTelemetry else CockpitOutline,
+                RoundedCornerShape(10.dp),
+              )
+              .clickable(enabled = !state.isRecording && !state.aiStabilization.isActive) {
+                onToggleAiStabilize()
+              }
+              .padding(horizontal = 6.dp, vertical = 4.dp)
+              .testTag("quick_ai_stabilize_toggle"),
+        ) {
+          Text(
+            text = if (state.aiPostStabilizeEnabled) "AI AUTO" else "AI OFF",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (state.aiPostStabilizeEnabled) CyanTelemetry else InkSecondary,
+            fontWeight = FontWeight.Bold,
+          )
+        }
         Box(
           modifier =
             Modifier.clip(RoundedCornerShape(10.dp))
@@ -485,11 +533,11 @@ private fun TopTelemetryBar(
                 RoundedCornerShape(10.dp),
               )
               .clickable(enabled = !state.isRecording) { onToggleAntiGhost() }
-              .padding(horizontal = 7.dp, vertical = 4.dp)
+              .padding(horizontal = 6.dp, vertical = 4.dp)
               .testTag("quick_anti_ghost_toggle"),
         ) {
           Text(
-            text = if (state.antiGhostEnabled) "ANTI-GHOST" else "LOW-LIGHT",
+            text = if (state.antiGhostEnabled) "NO-GHOST" else "LOW-LT",
             style = MaterialTheme.typography.labelSmall,
             color = if (state.antiGhostEnabled) HorizonGold else InkSecondary,
             fontWeight = FontWeight.Bold,
@@ -508,7 +556,7 @@ private fun TopTelemetryBar(
                 RoundedCornerShape(10.dp),
               )
               .clickable { onToggleSmartEis() }
-              .padding(horizontal = 7.dp, vertical = 4.dp)
+              .padding(horizontal = 6.dp, vertical = 4.dp)
               .testTag("quick_eis_toggle"),
         ) {
           Text(
@@ -523,16 +571,81 @@ private fun TopTelemetryBar(
             fontWeight = FontWeight.Bold,
           )
         }
-        if (state.mirrorFlip) {
-          Text(
-            text = if (state.mirrorCenterLock) "CENTER" else "MIRROR",
-            style = MaterialTheme.typography.labelSmall,
-            color = if (state.telemetry.isCenterAligned) EmeraldLock else HorizonGold,
-            fontWeight = FontWeight.Bold,
-          )
-        }
       }
     }
+  }
+}
+
+@Composable
+private fun AiStabilizingBanner(
+  phaseLabel: String,
+  progress: Float,
+  onCancel: () -> Unit,
+) {
+  Column(
+    modifier =
+      Modifier.widthIn(max = 420.dp)
+        .fillMaxWidth()
+        .clip(RoundedCornerShape(16.dp))
+        .background(CockpitSurfaceElevated.copy(alpha = 0.94f))
+        .border(1.dp, CyanTelemetry.copy(alpha = 0.7f), RoundedCornerShape(16.dp))
+        .padding(horizontal = 14.dp, vertical = 12.dp)
+        .testTag("ai_stabilizing_banner"),
+    verticalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.weight(1f),
+      ) {
+        Icon(
+          imageVector = Icons.Rounded.AutoFixHigh,
+          contentDescription = null,
+          tint = CyanTelemetry,
+          modifier = Modifier.size(18.dp),
+        )
+        Text(
+          text = phaseLabel.ifEmpty { "AI Stabilizing Video..." },
+          style = MaterialTheme.typography.labelMedium,
+          color = InkPrimary,
+          fontWeight = FontWeight.Bold,
+        )
+      }
+      Text(
+        text = "${(progress * 100f).roundToInt().coerceIn(0, 100)}%",
+        style = MaterialTheme.typography.labelMedium,
+        color = CyanTelemetry,
+        fontWeight = FontWeight.Bold,
+      )
+      Spacer(modifier = Modifier.size(8.dp))
+      Box(
+        modifier =
+          Modifier.clip(RoundedCornerShape(10.dp))
+            .background(CockpitSurface)
+            .border(1.dp, CockpitOutline, RoundedCornerShape(10.dp))
+            .clickable { onCancel() }
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .testTag("cancel_ai_stabilize_button"),
+      ) {
+        Text(
+          text = "Cancel",
+          style = MaterialTheme.typography.labelSmall,
+          color = InkSecondary,
+          fontWeight = FontWeight.Bold,
+        )
+      }
+    }
+    LinearProgressIndicator(
+      progress = { progress.coerceIn(0f, 1f) },
+      modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+      color = CyanTelemetry,
+      trackColor = CockpitSurface,
+    )
   }
 }
 
@@ -685,7 +798,9 @@ private fun BottomControlDeck(
           Modifier.size(80.dp)
             .clip(CircleShape)
             .border(3.dp, Color.White, CircleShape)
-            .clickable(enabled = state.isCameraReady) { onToggleRecording() }
+            .clickable(enabled = state.isCameraReady && !state.aiStabilization.isActive) {
+              onToggleRecording()
+            }
             .testTag("record_button"),
         contentAlignment = Alignment.Center,
       ) {
@@ -693,7 +808,10 @@ private fun BottomControlDeck(
           modifier =
             Modifier.size(innerSize)
               .clip(RoundedCornerShape(innerRadius))
-              .background(RecordRed)
+              .background(
+                if (state.aiStabilization.isActive) RecordRed.copy(alpha = 0.4f)
+                else RecordRed
+              )
         )
       }
 

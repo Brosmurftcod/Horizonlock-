@@ -149,11 +149,28 @@ fun ClipGallerySheet(
                   maxLines = 1,
                   overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                  text = formatDuration(clip.durationMs),
-                  style = MaterialTheme.typography.labelMedium,
-                  color = InkSecondary,
-                )
+                Row(
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    text = formatDuration(clip.durationMs),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = InkSecondary,
+                  )
+                  if (clip.isAiStabilized) {
+                    Text(
+                      text = "AI STABILIZED",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = CyanTelemetry,
+                      modifier =
+                        Modifier.clip(RoundedCornerShape(6.dp))
+                          .background(CyanTelemetry.copy(alpha = 0.16f))
+                          .border(1.dp, CyanTelemetry.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                          .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                  }
+                }
               }
             }
           }
