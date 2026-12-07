@@ -8,6 +8,7 @@ import androidx.camera.core.ViewPort
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,6 +31,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
   private var lastBoundViewPort: ViewPort? = null
   private var lastLifecycleOwner: LifecycleOwner? = null
   private var hasAudioPermission = false
+  private var lensSwitchJob: Job? = null
 
   init {
     sensorEngine.start()
@@ -133,10 +135,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
       qualityOption = state.qualityOption,
       fpsOption = state.fpsOption,
       disableSystemEis = state.disableSystemEis,
+      strictLensIsolation = state.strictLensIsolation,
       onBound = { hasTorch, expRange, expIndex, activeRes, fallbackNote ->
         _uiState.update {
           it.copy(
             isCameraReady = true,
+            isSwitchingLens = false,
             hasTorch = hasTorch,
             torchEnabled = false,
             exposureRange = expRange,
@@ -148,15 +152,42 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
       },
       onError = { err ->
-        _uiState.update { it.copy(cameraError = err, isCameraReady = false) }
+        _uiState.update {
+          it.copy(
+            cameraError = err,
+            isCameraReady = false,
+            isSwitchingLens = false,
+          )
+        }
       },
     )
   }
 
   fun selectLens(lens: CameraLensInfo) {
-    if (_uiState.value.isRecording || _uiState.value.selectedLens == lens) return
-    _uiState.update { it.copy(selectedLens = lens) }
-    rebindIfPossible()
+    val current = _uiState.value
+    if (current.isRecording || current.selectedLens == lens) return
+
+    lensSwitchJob?.cancel()
+    _uiState.update {
+      it.copy(
+        selectedLens = lens,
+        isSwitchingLens = true,
+        isCameraReady = false,
+        torchEnabled = false,
+      )
+    }
+
+    if (current.strictLensIsolation) {
+      // Explicitly close previous sensor stream before opening target lens
+      cameraEngine.unbindAllCameras()
+      lensSwitchJob =
+        viewModelScope.launch {
+          delay(75L)
+          rebindIfPossible()
+        }
+    } else {
+      rebindIfPossible()
+    }
   }
 
   fun setHorizonMode(mode: HorizonMode) {
@@ -177,6 +208,27 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
   fun setSmoothingPreset(preset: SmoothingPreset) {
     _uiState.update { it.copy(smoothingPreset = preset) }
     syncProcessorConfig()
+  }
+
+  fun toggleSmartEis() {
+    _uiState.update { it.copy(smartEisEnabled = !it.smartEisEnabled) }
+    syncProcessorConfig()
+  }
+
+  fun setEisStrength(strength: EisStrength) {
+    _uiState.update { it.copy(eisStrength = strength, smartEisEnabled = true) }
+    syncProcessorConfig()
+  }
+
+  fun toggleMirrorCenterLock() {
+    _uiState.update { it.copy(mirrorCenterLock = !it.mirrorCenterLock) }
+    syncProcessorConfig()
+  }
+
+  fun toggleStrictLensIsolation() {
+    if (_uiState.value.isRecording) return
+    _uiState.update { it.copy(strictLensIsolation = !it.strictLensIsolation) }
+    rebindIfPossible()
   }
 
   fun setCropStrategy(strategy: CropStrategy) {
@@ -289,15 +341,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
   private fun syncProcessorConfig() {
     val s = _uiState.value
+    val mirrorLockActive = s.mirrorFlip && s.mirrorCenterLock
     sensorEngine.updateConfig(
       displayRotationDeg = displayRotationDegrees,
       mode = s.horizonMode,
       smoothing = s.smoothingPreset,
       gyroLeadMs = s.gyroLeadMs,
+      smartEisEnabled = s.smartEisEnabled,
+      eisStrength = s.eisStrength,
+      mirrorCenterLockActive = mirrorLockActive,
     )
     surfaceProcessor.updateProcessingOptions(
       mode = s.horizonMode,
       cropStrategy = s.cropStrategy,
+      smartEisEnabled = s.smartEisEnabled,
       mirrorFlip = s.mirrorFlip,
       isFrontCamera = s.selectedLens?.isFront == true,
     )
@@ -305,6 +362,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
   override fun onCleared() {
     super.onCleared()
+    lensSwitchJob?.cancel()
     sensorEngine.stop()
     cameraEngine.release()
   }

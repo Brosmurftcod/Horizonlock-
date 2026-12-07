@@ -11,7 +11,7 @@ import kotlin.math.sqrt
 
 /**
  * Pure math utilities for 360-degree action-cam horizon lock, continuous phase unwrapping,
- * and zero-black-border inscribed rectangle crop calculation.
+ * 3-axis EIS safety margins, and zero-black-border inscribed rectangle crop calculation.
  */
 object HorizonMath {
 
@@ -78,12 +78,20 @@ object HorizonMath {
   }
 
   /**
+   * Soft-clamps a signed shift into [-maxAbs, +maxAbs] using a smooth saturation curve so rapid
+   * bumps never hit a hard mechanical stop.
+   */
+  fun softClampShift(rawShift: Float, maxAbs: Float): Float {
+    if (maxAbs <= 0f) return 0f
+    val normalized = rawShift / maxAbs
+    val saturated = kotlin.math.tanh(normalized.toDouble()).toFloat()
+    return saturated * maxAbs
+  }
+
+  /**
    * Computes the minimum isotropic zoom scale (>= 1.0) required so that a rotated target rectangle
    * of size (targetW, targetH) remains strictly inside the source sensor frame (sourceW, sourceH)
-   * with zero black borders.
-   *
-   * When constantActionCrop is true, uses the worst-case 360-degree diagonal bound so the FOV
-   * remains completely constant with zero zoom-breathing during fast 360-degree spins.
+   * with zero black borders even under maximum 3-axis EIS pitch/yaw translation shifts.
    */
   fun computeInscribedCropScale(
     sourceWidth: Int,
@@ -93,8 +101,14 @@ object HorizonMath {
     rollRad: Float,
     mode: HorizonMode,
     cropStrategy: CropStrategy,
+    maxEisShiftUv: Float = 0f,
   ): Float {
-    if (mode == HorizonMode.OFF || sourceWidth <= 0 || sourceHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) {
+    if (sourceWidth <= 0 || sourceHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) {
+      return 1.0f
+    }
+
+    val eisMargin = maxEisShiftUv.coerceIn(0f, 0.14f)
+    if (mode == HorizonMode.OFF && eisMargin <= 0f) {
       return 1.0f
     }
 
@@ -108,36 +122,44 @@ object HorizonMath {
     val fittedW = tw / baseFit
     val fittedH = th / baseFit
 
-    return when (cropStrategy) {
-      CropStrategy.CONSTANT_ACTION -> {
-        if (mode == HorizonMode.LOCK_360) {
-          // Exact worst-case over all 360 degrees: diagonal of fitted target must fit inside min(sw, sh)
-          val diagonal = sqrt(fittedW * fittedW + fittedH * fittedH)
-          val minSourceEdge = minOf(sw, sh)
-          (diagonal / minSourceEdge).coerceAtLeast(1.0f)
-        } else {
-          // 45-degree leveling mode: worst-case up to 45 degrees
-          val maxAngle = Math.toRadians(45.0).toFloat()
-          val c = cos(maxAngle)
-          val s = sin(maxAngle)
+    val baseHorizonScale =
+      when {
+        mode == HorizonMode.OFF -> 1.0f
+        cropStrategy == CropStrategy.CONSTANT_ACTION -> {
+          if (mode == HorizonMode.LOCK_360) {
+            // Exact worst-case over all 360 degrees: diagonal of fitted target fits min(sw, sh)
+            val diagonal = sqrt(fittedW * fittedW + fittedH * fittedH)
+            val minSourceEdge = minOf(sw, sh)
+            (diagonal / minSourceEdge).coerceAtLeast(1.0f)
+          } else {
+            // 45-degree leveling mode: worst-case up to 45 degrees
+            val maxAngle = Math.toRadians(45.0).toFloat()
+            val c = cos(maxAngle)
+            val s = sin(maxAngle)
+            val reqW = fittedW * c + fittedH * s
+            val reqH = fittedW * s + fittedH * c
+            max(reqW / sw, reqH / sh).coerceAtLeast(1.0f)
+          }
+        }
+        else -> {
+          val c = abs(cos(rollRad))
+          val s = abs(sin(rollRad))
           val reqW = fittedW * c + fittedH * s
           val reqH = fittedW * s + fittedH * c
           max(reqW / sw, reqH / sh).coerceAtLeast(1.0f)
         }
       }
-      CropStrategy.DYNAMIC_MAX_FOV -> {
-        val c = abs(cos(rollRad))
-        val s = abs(sin(rollRad))
-        val reqW = fittedW * c + fittedH * s
-        val reqH = fittedW * s + fittedH * c
-        max(reqW / sw, reqH / sh).coerceAtLeast(1.0f)
-      }
+
+    return if (eisMargin > 0f) {
+      (baseHorizonScale / (1f - 2f * eisMargin)).coerceAtLeast(1.0f)
+    } else {
+      baseHorizonScale
     }
   }
 
   /**
    * Computes the target compensation roll angle (radians) based on the active HorizonMode.
-   * In LEVEL_45 mode, clamps lock to +/-45 degrees with smooth asymptotic roll-off beyond 45 deg.
+   * In LEVEL_45 mode, clamps lock to +/-45 degrees cleanly.
    */
   fun applyHorizonModeLimit(unwrappedRollRad: Float, mode: HorizonMode): Float {
     return when (mode) {

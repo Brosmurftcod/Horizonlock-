@@ -19,6 +19,36 @@ enum class SmoothingPreset(
   CINEMA_SMOOTH("Cinema Smooth", followAlpha = 0.38f, maxCorrectionRadPerSec = 16f),
 }
 
+enum class EisStrength(
+  val label: String,
+  val shortLabel: String,
+  val maxShiftUv: Float,
+  val gainUvPerRad: Float,
+  val washoutTauSec: Float,
+) {
+  LIGHT(
+    label = "Light Walk",
+    shortLabel = "LIGHT",
+    maxShiftUv = 0.032f,
+    gainUvPerRad = 0.72f,
+    washoutTauSec = 0.32f,
+  ),
+  BALANCED(
+    label = "Sport Smooth",
+    shortLabel = "SPORT",
+    maxShiftUv = 0.055f,
+    gainUvPerRad = 0.95f,
+    washoutTauSec = 0.45f,
+  ),
+  ACTION_MAX(
+    label = "Smart 3-Axis Max",
+    shortLabel = "MAX",
+    maxShiftUv = 0.075f,
+    gainUvPerRad = 1.18f,
+    washoutTauSec = 0.58f,
+  ),
+}
+
 enum class CropStrategy(val label: String) {
   CONSTANT_ACTION("Constant FOV (Zero Breathing)"),
   DYNAMIC_MAX_FOV("Dynamic Max FOV"),
@@ -42,6 +72,7 @@ data class CameraLensInfo(
   val isFront: Boolean,
   val isUltraWide: Boolean,
   val logicalZoomRatio: Float = 1.0f,
+  val isPhysicalSensor: Boolean = true,
   val minZoomRatio: Float = 1.0f,
   val maxZoomRatio: Float = 1.0f,
   val supports4k: Boolean = true,
@@ -54,6 +85,10 @@ data class SensorTelemetry(
   val pitchDeg: Float = 0f,
   val angularVelocityDegPerSec: Float = 0f,
   val cropScale: Float = 1f,
+  val eisShiftXUv: Float = 0f,
+  val eisShiftYUv: Float = 0f,
+  val eisLoadPercent: Int = 0,
+  val isCenterAligned: Boolean = true,
   val sensorRateHz: Int = 0,
   val hasGyroscope: Boolean = false,
   val hasRotationVector: Boolean = false,
@@ -73,6 +108,10 @@ data class CameraUiState(
   val selectedLens: CameraLensInfo? = null,
   val horizonMode: HorizonMode = HorizonMode.LOCK_360,
   val smoothingPreset: SmoothingPreset = SmoothingPreset.ACTION_FAST,
+  val smartEisEnabled: Boolean = true,
+  val eisStrength: EisStrength = EisStrength.ACTION_MAX,
+  val mirrorCenterLock: Boolean = true,
+  val strictLensIsolation: Boolean = true,
   val cropStrategy: CropStrategy = CropStrategy.CONSTANT_ACTION,
   val qualityOption: VideoQualityOption = VideoQualityOption.FHD_1080,
   val fpsOption: TargetFpsOption = TargetFpsOption.FPS_60,
@@ -88,6 +127,7 @@ data class CameraUiState(
   val isRecording: Boolean = false,
   val recordingDurationMs: Long = 0L,
   val isCameraReady: Boolean = false,
+  val isSwitchingLens: Boolean = false,
   val cameraError: String? = null,
   val statusBanner: String? = null,
   val activeFrameRate: Int = 0,

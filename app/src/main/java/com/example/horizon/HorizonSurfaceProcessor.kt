@@ -129,6 +129,7 @@ class HorizonSurfaceProcessor(
     private set
   @Volatile private var horizonMode: HorizonMode = HorizonMode.LOCK_360
   @Volatile private var cropStrategy: CropStrategy = CropStrategy.CONSTANT_ACTION
+  @Volatile private var smartEisEnabled: Boolean = true
   @Volatile private var mirrorFlip: Boolean = false
   @Volatile private var isFrontCamera: Boolean = false
 
@@ -142,11 +143,13 @@ class HorizonSurfaceProcessor(
   fun updateProcessingOptions(
     mode: HorizonMode,
     cropStrategy: CropStrategy,
+    smartEisEnabled: Boolean,
     mirrorFlip: Boolean,
     isFrontCamera: Boolean,
   ) {
     this.horizonMode = mode
     this.cropStrategy = cropStrategy
+    this.smartEisEnabled = smartEisEnabled
     this.mirrorFlip = mirrorFlip
     this.isFrontCamera = isFrontCamera
   }
@@ -490,9 +493,12 @@ class HorizonSurfaceProcessor(
     val mode = horizonMode
     val strategy = cropStrategy
     val mirror = mirrorFlip
-    val rawRollRad = sensorEngine.queryCompensatedRollRad(frameTimestampNs)
+    val comp = sensorEngine.queryCompensatedFrame(frameTimestampNs)
     // Rear camera compensates -rollRad; Front camera output is horizontally mirrored by CameraX
-    val signedRollRad = if (isFrontCamera) rawRollRad else -rawRollRad
+    val signedRollRad = if (isFrontCamera) comp.rollRad else -comp.rollRad
+    val eisX = if (smartEisEnabled) (if (isFrontCamera) -comp.eisShiftXUv else comp.eisShiftXUv) else 0f
+    val eisY = if (smartEisEnabled) comp.eisShiftYUv else 0f
+    val eisMargin = if (smartEisEnabled) comp.maxEisShiftUv else 0f
 
     if (outputTargets.isEmpty()) return
 
@@ -526,6 +532,7 @@ class HorizonSurfaceProcessor(
           rollRad = signedRollRad,
           mode = mode,
           cropStrategy = strategy,
+          maxEisShiftUv = eisMargin,
         )
       reportedCropScale = cropScale
 
@@ -535,6 +542,8 @@ class HorizonSurfaceProcessor(
         rollRad = signedRollRad,
         cropScale = cropScale,
         mirror = mirror,
+        eisShiftXUv = eisX,
+        eisShiftYUv = eisY,
       )
 
       GLES20.glUseProgram(programId)
@@ -574,10 +583,12 @@ class HorizonSurfaceProcessor(
     rollRad: Float,
     cropScale: Float,
     mirror: Boolean,
+    eisShiftXUv: Float,
+    eisShiftYUv: Float,
   ) {
     Matrix.setIdentityM(stabilizeMatrix, 0)
-    // T_back: +0.5, +0.5
-    Matrix.translateM(stabilizeMatrix, 0, 0.5f, 0.5f, 0f)
+    // T_back + 3-Axis Pitch/Yaw EIS Shift inside reserved UV border: 0.5 + shift
+    Matrix.translateM(stabilizeMatrix, 0, 0.5f + eisShiftXUv, 0.5f + eisShiftYUv, 0f)
     // S_to_uv: (1/w, 1/h)
     Matrix.scaleM(stabilizeMatrix, 0, 1f / outWidth, 1f / outHeight, 1f)
     // Rotate Z

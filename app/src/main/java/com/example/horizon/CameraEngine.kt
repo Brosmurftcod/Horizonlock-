@@ -42,9 +42,9 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.atan
 
 /**
- * Manages CameraX lifecycle binding, Xiaomi 14 ultra-wide lens discovery, Camera2Interop
- * low-latency / EIS-off / 60fps configuration, and MediaStore MP4 recording routed through
- * [HorizonSurfaceProcessor].
+ * Manages CameraX lifecycle binding, discrete Xiaomi 14 ultra-wide lens discovery, strict
+ * previous-camera teardown before lens switching, Camera2Interop low-latency / 60fps tuning,
+ * and MediaStore MP4 recording routed through [HorizonSurfaceProcessor].
  */
 class CameraEngine(
   private val context: Context,
@@ -56,6 +56,7 @@ class CameraEngine(
 
   private var cameraProvider: ProcessCameraProvider? = null
   private var boundCamera: Camera? = null
+  private var boundLensId: String? = null
   private var previewUseCase: Preview? = null
   private var videoCapture: VideoCapture<Recorder>? = null
   private var activeRecording: Recording? = null
@@ -98,7 +99,8 @@ class CameraEngine(
 
   @OptIn(ExperimentalCamera2Interop::class)
   private fun discoverLenses(provider: ProcessCameraProvider): List<CameraLensInfo> {
-    val backCandidates = mutableListOf<CameraLensInfo>()
+    val physicalBackCandidates = mutableListOf<CameraLensInfo>()
+    val logicalZoomFallbackCandidates = mutableListOf<CameraLensInfo>()
     val frontCandidates = mutableListOf<CameraLensInfo>()
 
     for (info in provider.availableCameraInfos) {
@@ -133,7 +135,7 @@ class CameraEngine(
 
         if (facing == CameraCharacteristics.LENS_FACING_BACK) {
           val isPhysicalUltraWide = hfov >= 92f || minFocal <= 2.9f
-          backCandidates.add(
+          physicalBackCandidates.add(
             CameraLensInfo(
               id = camId,
               label = if (isPhysicalUltraWide) "0.6x UW" else "1.0x",
@@ -142,6 +144,7 @@ class CameraEngine(
               isFront = false,
               isUltraWide = isPhysicalUltraWide,
               logicalZoomRatio = 1.0f,
+              isPhysicalSensor = true,
               minZoomRatio = minZoom,
               maxZoomRatio = maxZoom,
               supports4k = supports4k,
@@ -149,9 +152,10 @@ class CameraEngine(
             )
           )
 
+          // Prepare logical zoom UW entry only as a fallback when no physical UW sensor is exposed
           if (minZoom <= 0.75f && !isPhysicalUltraWide) {
             val ratioStr = String.format(Locale.US, "%.1fx UW", minZoom)
-            backCandidates.add(
+            logicalZoomFallbackCandidates.add(
               CameraLensInfo(
                 id = camId,
                 label = ratioStr,
@@ -160,6 +164,7 @@ class CameraEngine(
                 isFront = false,
                 isUltraWide = true,
                 logicalZoomRatio = minZoom,
+                isPhysicalSensor = false,
                 minZoomRatio = minZoom,
                 maxZoomRatio = maxZoom,
                 supports4k = supports4k,
@@ -177,6 +182,7 @@ class CameraEngine(
               isFront = true,
               isUltraWide = false,
               logicalZoomRatio = 1.0f,
+              isPhysicalSensor = true,
               minZoomRatio = minZoom,
               maxZoomRatio = maxZoom,
               supports4k = supports4k,
@@ -189,15 +195,24 @@ class CameraEngine(
       }
     }
 
+    val hasDiscretePhysicalUw = physicalBackCandidates.any { it.isUltraWide }
+    val combinedBack =
+      if (hasDiscretePhysicalUw) {
+        // Avoid duplicating UW with logical main camera 0.6x zoom so the main lens truly closes in UW
+        physicalBackCandidates
+      } else {
+        physicalBackCandidates + logicalZoomFallbackCandidates
+      }
+
     // De-duplicate and sort widest ultra-wide first, then main, then tele, then front
     val sortedBack =
-      backCandidates
+      combinedBack
         .distinctBy { "${it.id}_${it.logicalZoomRatio}" }
         .sortedByDescending { it.horizontalFovDeg }
         .mapIndexed { idx, lens ->
           when {
             lens.isUltraWide -> lens
-            idx == 0 && backCandidates.size > 1 ->
+            idx == 0 && combinedBack.size > 1 ->
               lens.copy(isUltraWide = true, label = "0.6x UW")
             lens.focalLengthMm > 8f -> lens.copy(label = "3.2x")
             else -> lens.copy(label = "1.0x")
@@ -205,6 +220,21 @@ class CameraEngine(
         }
 
     return sortedBack + frontCandidates.take(1)
+  }
+
+  /**
+   * Explicitly closes active Preview, VideoCapture, and CameraX bindings so the previously active
+   * lens sensor powers down completely before opening a different lens.
+   */
+  fun unbindAllCameras() {
+    runCatching { boundCamera?.cameraControl?.enableTorch(false) }
+    boundCamera = null
+    boundLensId = null
+    previewUseCase?.setSurfaceProvider(null)
+    previewUseCase = null
+    videoCapture = null
+    measuredPreviewFps = 0
+    cameraProvider?.unbindAll()
   }
 
   @OptIn(ExperimentalCamera2Interop::class)
@@ -216,6 +246,7 @@ class CameraEngine(
     qualityOption: VideoQualityOption,
     fpsOption: TargetFpsOption,
     disableSystemEis: Boolean,
+    strictLensIsolation: Boolean,
     onBound: (
       hasTorch: Boolean,
       exposureRange: IntRange,
@@ -234,7 +265,7 @@ class CameraEngine(
               cameraInfos.filter { info ->
                 Camera2CameraInfo.from(info).cameraId == lens.id
               }
-            if (match.isNotEmpty()) match else cameraInfos.take(1)
+            if (match.isNotEmpty()) match.take(1) else cameraInfos.take(1)
           }
         )
         .build()
@@ -274,7 +305,11 @@ class CameraEngine(
     var lastException: Exception? = null
     for (attempt in attempts) {
       try {
-        provider.unbindAll()
+        if (strictLensIsolation || boundLensId != lens.id) {
+          unbindAllCameras()
+        } else {
+          provider.unbindAll()
+        }
 
         val previewBuilder = Preview.Builder()
         if (attempt.useCamera2Tuning) {
@@ -325,8 +360,9 @@ class CameraEngine(
             useCaseGroupBuilder.build(),
           )
         boundCamera = camera
+        boundLensId = lens.id
 
-        if (lens.logicalZoomRatio != 1.0f) {
+        if (!lens.isPhysicalSensor && lens.logicalZoomRatio != 1.0f) {
           runCatching { camera.cameraControl.setZoomRatio(lens.logicalZoomRatio) }
         }
 
@@ -546,7 +582,7 @@ class CameraEngine(
   fun release() {
     activeRecording?.stop()
     activeRecording = null
-    cameraProvider?.unbindAll()
+    unbindAllCameras()
     surfaceProcessor.release()
   }
 }

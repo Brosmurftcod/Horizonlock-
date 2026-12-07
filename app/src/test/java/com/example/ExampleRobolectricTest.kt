@@ -2,6 +2,7 @@ package com.example
 
 import android.Manifest
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
@@ -41,6 +42,7 @@ class ExampleRobolectricTest {
     val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
     val activity = controller.get()
     assertTrue(!activity.isFinishing)
+    assertEquals(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, activity.requestedOrientation)
     controller.pause().stop().destroy()
   }
 }

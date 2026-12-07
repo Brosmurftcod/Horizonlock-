@@ -25,6 +25,9 @@ fun HorizonHudOverlay(
   horizonMode: HorizonMode,
   showRuleOfThirds: Boolean,
   showHorizonHud: Boolean,
+  mirrorFlip: Boolean,
+  mirrorCenterLock: Boolean,
+  smartEisEnabled: Boolean,
   focusTapOffset: Offset?,
   modifier: Modifier = Modifier,
 ) {
@@ -42,6 +45,57 @@ fun HorizonHudOverlay(
         drawLine(gridColor, Offset(2f * w / 3f, 0f), Offset(2f * w / 3f, h), strokeWidth = stroke)
         drawLine(gridColor, Offset(0f, h / 3f), Offset(w, h / 3f), strokeWidth = stroke)
         drawLine(gridColor, Offset(0f, 2f * h / 3f), Offset(w, 2f * h / 3f), strokeWidth = stroke)
+      }
+
+      // Mirror Mode: Precision Center-Lock Optical Target Brackets
+      if (mirrorFlip && mirrorCenterLock) {
+        val targetColor =
+          if (telemetry.isCenterAligned) EmeraldLock else HorizonGold
+        val boxHalfW = 46.dp.toPx()
+        val boxHalfH = 62.dp.toPx()
+        val cornerLen = 16.dp.toPx()
+        val bracketStroke = 2.2.dp.toPx()
+
+        // Vertical optical centerline ticks
+        drawLine(
+          color = targetColor.copy(alpha = 0.45f),
+          start = Offset(cx, cy - boxHalfH - 12.dp.toPx()),
+          end = Offset(cx, cy - boxHalfH + 4.dp.toPx()),
+          strokeWidth = 1.4.dp.toPx(),
+          cap = StrokeCap.Round,
+        )
+        drawLine(
+          color = targetColor.copy(alpha = 0.45f),
+          start = Offset(cx, cy + boxHalfH - 4.dp.toPx()),
+          end = Offset(cx, cy + boxHalfH + 12.dp.toPx()),
+          strokeWidth = 1.4.dp.toPx(),
+          cap = StrokeCap.Round,
+        )
+
+        // Four corner L-brackets locking mirror reflection centered
+        val corners =
+          listOf(
+            Offset(cx - boxHalfW, cy - boxHalfH) to (1f to 1f),
+            Offset(cx + boxHalfW, cy - boxHalfH) to (-1f to 1f),
+            Offset(cx - boxHalfW, cy + boxHalfH) to (1f to -1f),
+            Offset(cx + boxHalfW, cy + boxHalfH) to (-1f to -1f),
+          )
+        for ((pt, dir) in corners) {
+          drawLine(
+            color = targetColor.copy(alpha = 0.92f),
+            start = pt,
+            end = Offset(pt.x + dir.first * cornerLen, pt.y),
+            strokeWidth = bracketStroke,
+            cap = StrokeCap.Round,
+          )
+          drawLine(
+            color = targetColor.copy(alpha = 0.92f),
+            start = pt,
+            end = Offset(pt.x, pt.y + dir.second * cornerLen),
+            strokeWidth = bracketStroke,
+            cap = StrokeCap.Round,
+          )
+        }
       }
 
       if (showHorizonHud) {
@@ -94,6 +148,18 @@ fun HorizonHudOverlay(
             end = Offset(cx, cy - tiltRadius + 6.dp.toPx()),
             strokeWidth = 2.5.dp.toPx(),
             cap = StrokeCap.Round,
+          )
+        }
+
+        // Live 3-axis EIS pitch/yaw optical stabilization spring dot
+        if (smartEisEnabled) {
+          val eisDotDx = (telemetry.eisShiftXUv * 220f).dp.toPx()
+          val eisDotDy = (-telemetry.eisShiftYUv * 220f).dp.toPx()
+          drawCircle(
+            color = EmeraldLock.copy(alpha = 0.85f),
+            radius = 5.dp.toPx(),
+            center = Offset(cx + eisDotDx, cy + eisDotDy),
+            style = Stroke(width = 1.5.dp.toPx()),
           )
         }
 

@@ -36,6 +36,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.horizon.CameraUiState
 import com.example.horizon.CropStrategy
+import com.example.horizon.EisStrength
 import com.example.horizon.SmoothingPreset
 import com.example.horizon.TargetFpsOption
 import com.example.horizon.VideoQualityOption
@@ -56,6 +57,10 @@ fun SettingsSheet(
   state: CameraUiState,
   onDismiss: () -> Unit,
   onSmoothingSelected: (SmoothingPreset) -> Unit,
+  onToggleSmartEis: () -> Unit,
+  onEisStrengthSelected: (EisStrength) -> Unit,
+  onToggleMirrorCenterLock: () -> Unit,
+  onToggleStrictLensIsolation: () -> Unit,
   onCropStrategySelected: (CropStrategy) -> Unit,
   onGyroLeadChange: (Float) -> Unit,
   onQualitySelected: (VideoQualityOption) -> Unit,
@@ -81,13 +86,66 @@ fun SettingsSheet(
       verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
       Text(
-        text = "HORIZON LOCK & HARDWARE TUNING",
+        text = "HORIZON LOCK & SMART EIS TUNING",
         style = MaterialTheme.typography.titleMedium,
         color = CyanTelemetry,
       )
 
+      // Smart 3-Axis Pitch/Yaw EIS
+      ToggleSettingRow(
+        title = "Smart 3-Axis GPU EIS",
+        subtitle = "Absorbs walking footsteps & hand tremor across pitch/yaw using live 500Hz gyro fusion.",
+        checked = state.smartEisEnabled,
+        enabled = true,
+        testTag = "toggle_smart_eis",
+        onToggle = onToggleSmartEis,
+      )
+
+      if (state.smartEisEnabled) {
+        SectionHeader("3-AXIS EIS DAMPING STRENGTH")
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          EisStrength.entries.forEach { strength ->
+            val selected = state.eisStrength == strength
+            FilterChip(
+              selected = selected,
+              onClick = { onEisStrengthSelected(strength) },
+              label = { Text(strength.label) },
+              modifier = Modifier.testTag("eis_${strength.name.lowercase()}"),
+              colors =
+                FilterChipDefaults.filterChipColors(
+                  selectedContainerColor = EmeraldLock.copy(alpha = 0.22f),
+                  selectedLabelColor = EmeraldLock,
+                ),
+            )
+          }
+        }
+      }
+
+      ToggleSettingRow(
+        title = "Mirror Center-Lock Framing",
+        subtitle = "Locks camera centered in mirror mode with faster optical recentering & target guide.",
+        checked = state.mirrorCenterLock,
+        enabled = true,
+        testTag = "toggle_mirror_center_lock",
+        onToggle = onToggleMirrorCenterLock,
+      )
+
+      ToggleSettingRow(
+        title = "Strict Single-Lens Isolation",
+        subtitle = "Explicitly closes the main 1.0x camera hardware whenever Ultra-Wide is active.",
+        checked = state.strictLensIsolation,
+        enabled = !state.isRecording,
+        testTag = "toggle_strict_lens",
+        onToggle = onToggleStrictLensIsolation,
+      )
+
+      HorizontalDivider(color = CockpitOutline)
+
       // Smoothing response
-      SectionHeader("IMU RESPONSE PROFILE")
+      SectionHeader("IMU HORIZON RESPONSE PROFILE")
       FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -231,7 +289,7 @@ fun SettingsSheet(
       // Toggles
       ToggleSettingRow(
         title = "Anti-Jelly Sync (Disable System EIS)",
-        subtitle = "Recommended on Xiaomi 14 so HyperOS EIS does not fight GPU 360° Horizon Lock.",
+        subtitle = "Recommended on Xiaomi 14 so HyperOS EIS does not fight GPU 360° + 3-Axis EIS.",
         checked = state.disableSystemEis,
         enabled = !state.isRecording,
         testTag = "toggle_anti_jelly",
@@ -262,11 +320,12 @@ fun SettingsSheet(
           style = MaterialTheme.typography.labelMedium,
           color = EmeraldLock,
         )
-        DiagnosticLine("Device", state.deviceModelLabel)
+        DiagnosticLine("Device", "${state.deviceModelLabel} (Portrait Locked)")
         DiagnosticLine(
           "Active Lens",
           state.selectedLens?.let {
-            "${it.label} (${String.format(Locale.US, "%.1fmm • %.0f° FOV", it.focalLengthMm, it.horizontalFovDeg)})"
+            val modeTag = if (it.isPhysicalSensor) "Physical ID ${it.id}" else "Logical ${it.id}"
+            "${it.label} [$modeTag • ${String.format(Locale.US, "%.1fmm", it.focalLengthMm)}]"
           } ?: "Detecting...",
         )
         DiagnosticLine(
@@ -274,8 +333,12 @@ fun SettingsSheet(
           "RotVec=${if (state.telemetry.hasRotationVector) "ON" else "NO"} • Gyro=${if (state.telemetry.hasGyroscope) "ON" else "NO"} (${state.telemetry.sensorRateHz} Hz)",
         )
         DiagnosticLine(
-          "GPU Pipeline",
-          "GLES 2.0 SurfaceProcessor • Crop ${String.format(Locale.US, "%.2fx", state.telemetry.cropScale)}",
+          "GPU 3-Axis EIS",
+          if (state.smartEisEnabled) {
+            "${state.eisStrength.shortLabel} (${state.telemetry.eisLoadPercent}% load) • Crop ${String.format(Locale.US, "%.2fx", state.telemetry.cropScale)}"
+          } else {
+            "OFF • Crop ${String.format(Locale.US, "%.2fx", state.telemetry.cropScale)}"
+          },
         )
       }
 

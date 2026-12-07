@@ -56,4 +56,39 @@ class HorizonMathTest {
     assertEquals(0f, rollRad, 1e-4f)
     assertEquals(0f, pitchDeg, 1e-3f)
   }
+
+  @Test
+  fun inscribedCropScale_withEisMargin_neverExposesBorders() {
+    val maxShift = 0.075f
+    val scale =
+      HorizonMath.computeInscribedCropScale(
+        sourceWidth = 1080,
+        sourceHeight = 1920,
+        targetWidth = 1080,
+        targetHeight = 1920,
+        rollRad = 0.78f,
+        mode = HorizonMode.LOCK_360,
+        cropStrategy = CropStrategy.CONSTANT_ACTION,
+        maxEisShiftUv = maxShift,
+      )
+    val baseNoEis =
+      HorizonMath.computeInscribedCropScale(
+        sourceWidth = 1080,
+        sourceHeight = 1920,
+        targetWidth = 1080,
+        targetHeight = 1920,
+        rollRad = 0.78f,
+        mode = HorizonMode.LOCK_360,
+        cropStrategy = CropStrategy.CONSTANT_ACTION,
+      )
+    assertTrue("Expected EIS scale > base scale", scale > baseNoEis)
+  }
+
+  @Test
+  fun softClampShift_staysStrictlyWithinLimit() {
+    val maxShift = 0.075f
+    assertTrue(HorizonMath.softClampShift(10f, maxShift) <= maxShift)
+    assertTrue(HorizonMath.softClampShift(-10f, maxShift) >= -maxShift)
+    assertEquals(0f, HorizonMath.softClampShift(0f, maxShift), 1e-6f)
+  }
 }

@@ -85,6 +85,7 @@ import com.example.ui.theme.CockpitOutline
 import com.example.ui.theme.CockpitSurface
 import com.example.ui.theme.CockpitSurfaceElevated
 import com.example.ui.theme.CyanTelemetry
+import com.example.ui.theme.EmeraldLock
 import com.example.ui.theme.HorizonGold
 import com.example.ui.theme.InkPrimary
 import com.example.ui.theme.InkSecondary
@@ -208,12 +209,24 @@ fun CameraScreen(viewModel: CameraViewModel) {
         },
     )
 
-    // Precision Horizon Lock & Gyro HUD Overlay
+    // Smooth blackout scrim while closing previous physical lens hardware during switch
+    AnimatedVisibility(
+      visible = state.isSwitchingLens,
+      enter = fadeIn(),
+      exit = fadeOut(),
+    ) {
+      Box(modifier = Modifier.fillMaxSize().background(ObsidianBg.copy(alpha = 0.85f)))
+    }
+
+    // Precision Horizon Lock, Mirror Center-Lock & 3-Axis Gyro HUD Overlay
     HorizonHudOverlay(
       telemetry = state.telemetry,
       horizonMode = state.horizonMode,
       showRuleOfThirds = state.showRuleOfThirds,
       showHorizonHud = state.showHorizonHud,
+      mirrorFlip = state.mirrorFlip,
+      mirrorCenterLock = state.mirrorCenterLock,
+      smartEisEnabled = state.smartEisEnabled,
       focusTapOffset = focusTapOffset,
     )
 
@@ -221,6 +234,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
     TopTelemetryBar(
       state = state,
       onToggleMirror = viewModel::toggleMirrorFlip,
+      onToggleSmartEis = viewModel::toggleSmartEis,
       onToggleHud = viewModel::toggleHorizonHud,
       onToggleTorch = viewModel::toggleTorch,
       onOpenSettings = { viewModel.setShowSettingsSheet(true) },
@@ -270,6 +284,10 @@ fun CameraScreen(viewModel: CameraViewModel) {
         state = state,
         onDismiss = { viewModel.setShowSettingsSheet(false) },
         onSmoothingSelected = viewModel::setSmoothingPreset,
+        onToggleSmartEis = viewModel::toggleSmartEis,
+        onEisStrengthSelected = viewModel::setEisStrength,
+        onToggleMirrorCenterLock = viewModel::toggleMirrorCenterLock,
+        onToggleStrictLensIsolation = viewModel::toggleStrictLensIsolation,
         onCropStrategySelected = viewModel::setCropStrategy,
         onGyroLeadChange = viewModel::setGyroLeadMs,
         onQualitySelected = viewModel::setQualityOption,
@@ -301,6 +319,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
 private fun TopTelemetryBar(
   state: CameraUiState,
   onToggleMirror: () -> Unit,
+  onToggleSmartEis: () -> Unit,
   onToggleHud: () -> Unit,
   onToggleTorch: () -> Unit,
   onOpenSettings: () -> Unit,
@@ -407,7 +426,7 @@ private fun TopTelemetryBar(
       }
     }
 
-    // Sub-row: Live Roll degree & Spin Velocity badge + Mirror Mode indicator
+    // Sub-row: Live Roll degree & Spin Velocity + Smart EIS pill + Mirror Center-Lock indicator
     Row(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.SpaceBetween,
@@ -416,7 +435,7 @@ private fun TopTelemetryBar(
       val rollText =
         String.format(
           Locale.US,
-          "TILT %+.1f°  •  SPIN %.0f°/s",
+          "TILT %+.1f° • SPIN %.0f°/s",
           state.telemetry.rawRollDeg,
           abs(state.telemetry.angularVelocityDegPerSec),
         )
@@ -425,13 +444,43 @@ private fun TopTelemetryBar(
         style = MaterialTheme.typography.labelSmall,
         color = CyanTelemetry,
       )
-      if (state.mirrorFlip) {
-        Text(
-          text = "MIRROR ON",
-          style = MaterialTheme.typography.labelSmall,
-          color = HorizonGold,
-          fontWeight = FontWeight.Bold,
-        )
+      Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Box(
+          modifier =
+            Modifier.clip(RoundedCornerShape(10.dp))
+              .background(
+                if (state.smartEisEnabled) EmeraldLock.copy(alpha = 0.2f)
+                else CockpitSurface.copy(alpha = 0.65f)
+              )
+              .border(
+                1.dp,
+                if (state.smartEisEnabled) EmeraldLock else CockpitOutline,
+                RoundedCornerShape(10.dp),
+              )
+              .clickable { onToggleSmartEis() }
+              .padding(horizontal = 8.dp, vertical = 3.dp)
+              .testTag("quick_eis_toggle"),
+        ) {
+          Text(
+            text =
+              if (state.smartEisEnabled) "EIS ${state.eisStrength.shortLabel}"
+              else "EIS OFF",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (state.smartEisEnabled) EmeraldLock else InkSecondary,
+            fontWeight = FontWeight.Bold,
+          )
+        }
+        if (state.mirrorFlip) {
+          Text(
+            text = if (state.mirrorCenterLock) "MIRROR • CENTER LOCK" else "MIRROR ON",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (state.telemetry.isCenterAligned) EmeraldLock else HorizonGold,
+            fontWeight = FontWeight.Bold,
+          )
+        }
       }
     }
   }
@@ -531,7 +580,7 @@ private fun BottomControlDeck(
                   if (selected) CyanTelemetry else CockpitOutline,
                   RoundedCornerShape(18.dp),
                 )
-                .clickable(enabled = !state.isRecording) { onSelectLens(lens) }
+                .clickable(enabled = !state.isRecording && !state.isSwitchingLens) { onSelectLens(lens) }
                 .padding(horizontal = 14.dp, vertical = 8.dp)
                 .testTag("lens_${lens.label.lowercase().replace(" ", "_")}"),
           ) {
