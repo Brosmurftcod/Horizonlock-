@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/horizon_cam_icon_1796638563425"
+        android:drawable="@drawable/horizon_minimal_logo"
         android:gravity="center" />
 </layer-list>

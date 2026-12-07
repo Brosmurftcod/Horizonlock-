@@ -102,65 +102,81 @@ class CameraEngine(
     val frontCandidates = mutableListOf<CameraLensInfo>()
 
     for (info in provider.availableCameraInfos) {
-      val c2Info = Camera2CameraInfo.from(info)
-      val camId = c2Info.cameraId
-      val facing = c2Info.getCameraCharacteristic(CameraCharacteristics.LENS_FACING)
-      val focalLengths =
-        c2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-      val physicalSize =
-        c2Info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
-      val fpsRanges =
-        c2Info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+      runCatching {
+        val c2Info = Camera2CameraInfo.from(info)
+        val camId = c2Info.cameraId
+        val facing = c2Info.getCameraCharacteristic(CameraCharacteristics.LENS_FACING)
+        val focalLengths =
+          c2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+        val physicalSize =
+          c2Info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        val fpsRanges =
+          c2Info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
 
-      val minFocal = focalLengths?.minOrNull() ?: 4.2f
-      val hfov =
-        if (physicalSize != null && physicalSize.width > 0f && minFocal > 0f) {
-          Math.toDegrees(2.0 * atan((physicalSize.width / (2.0 * minFocal)))).toFloat()
-        } else {
-          72f
-        }
+        val minFocal = focalLengths?.minOrNull() ?: 4.2f
+        val hfov =
+          if (physicalSize != null && physicalSize.width > 0f && minFocal > 0f) {
+            Math.toDegrees(2.0 * atan((physicalSize.width / (2.0 * minFocal)))).toFloat()
+          } else {
+            72f
+          }
 
-      val zoomState = info.zoomState.value
-      val minZoom = zoomState?.minZoomRatio ?: 1.0f
-      val maxZoom = zoomState?.maxZoomRatio ?: 1.0f
+        val zoomState = info.zoomState.value
+        val minZoom = zoomState?.minZoomRatio ?: 1.0f
+        val maxZoom = zoomState?.maxZoomRatio ?: 1.0f
 
-      val videoCapabilities = Recorder.getVideoCapabilities(info)
-      val supportedQualities =
-        videoCapabilities.getSupportedQualities(androidx.camera.core.DynamicRange.SDR)
-      val supports4k = supportedQualities.contains(Quality.UHD)
-      val supports60Fps = fpsRanges?.any { it.upper >= 60 } == true
+        val videoCapabilities = Recorder.getVideoCapabilities(info)
+        val supportedQualities =
+          videoCapabilities.getSupportedQualities(androidx.camera.core.DynamicRange.SDR)
+        val supports4k = supportedQualities.contains(Quality.UHD)
+        val supports60Fps = fpsRanges?.any { it.upper >= 60 } == true
 
-      if (facing == CameraCharacteristics.LENS_FACING_BACK) {
-        // If logical multi-camera supports zooming out (< 0.75x) AND has no separate wider lens yet,
-        // add a virtual 0.6x Ultra-Wide selector entry targeting its minZoomRatio (Xiaomi HyperOS pattern)
-        val isPhysicalUltraWide = hfov >= 92f || minFocal <= 2.9f
-        backCandidates.add(
-          CameraLensInfo(
-            id = camId,
-            label = if (isPhysicalUltraWide) "0.6x UW" else "1.0x",
-            focalLengthMm = minFocal,
-            horizontalFovDeg = hfov,
-            isFront = false,
-            isUltraWide = isPhysicalUltraWide,
-            logicalZoomRatio = 1.0f,
-            minZoomRatio = minZoom,
-            maxZoomRatio = maxZoom,
-            supports4k = supports4k,
-            supports60Fps = supports60Fps,
-          )
-        )
-
-        if (minZoom <= 0.75f && !isPhysicalUltraWide) {
-          val ratioStr = String.format(Locale.US, "%.1fx UW", minZoom)
+        if (facing == CameraCharacteristics.LENS_FACING_BACK) {
+          val isPhysicalUltraWide = hfov >= 92f || minFocal <= 2.9f
           backCandidates.add(
             CameraLensInfo(
               id = camId,
-              label = ratioStr,
-              focalLengthMm = minFocal * minZoom,
-              horizontalFovDeg = (hfov / minZoom).coerceAtMost(128f),
+              label = if (isPhysicalUltraWide) "0.6x UW" else "1.0x",
+              focalLengthMm = minFocal,
+              horizontalFovDeg = hfov,
               isFront = false,
-              isUltraWide = true,
-              logicalZoomRatio = minZoom,
+              isUltraWide = isPhysicalUltraWide,
+              logicalZoomRatio = 1.0f,
+              minZoomRatio = minZoom,
+              maxZoomRatio = maxZoom,
+              supports4k = supports4k,
+              supports60Fps = supports60Fps,
+            )
+          )
+
+          if (minZoom <= 0.75f && !isPhysicalUltraWide) {
+            val ratioStr = String.format(Locale.US, "%.1fx UW", minZoom)
+            backCandidates.add(
+              CameraLensInfo(
+                id = camId,
+                label = ratioStr,
+                focalLengthMm = minFocal * minZoom,
+                horizontalFovDeg = (hfov / minZoom).coerceAtMost(128f),
+                isFront = false,
+                isUltraWide = true,
+                logicalZoomRatio = minZoom,
+                minZoomRatio = minZoom,
+                maxZoomRatio = maxZoom,
+                supports4k = supports4k,
+                supports60Fps = supports60Fps,
+              )
+            )
+          }
+        } else if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
+          frontCandidates.add(
+            CameraLensInfo(
+              id = camId,
+              label = "Front",
+              focalLengthMm = minFocal,
+              horizontalFovDeg = hfov,
+              isFront = true,
+              isUltraWide = false,
+              logicalZoomRatio = 1.0f,
               minZoomRatio = minZoom,
               maxZoomRatio = maxZoom,
               supports4k = supports4k,
@@ -168,22 +184,8 @@ class CameraEngine(
             )
           )
         }
-      } else if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
-        frontCandidates.add(
-          CameraLensInfo(
-            id = camId,
-            label = "Front",
-            focalLengthMm = minFocal,
-            horizontalFovDeg = hfov,
-            isFront = true,
-            isUltraWide = false,
-            logicalZoomRatio = 1.0f,
-            minZoomRatio = minZoom,
-            maxZoomRatio = maxZoom,
-            supports4k = supports4k,
-            supports60Fps = supports60Fps,
-          )
-        )
+      }.onFailure { err ->
+        Log.w(TAG, "Skipped camera lens due to capability read error", err)
       }
     }
 
@@ -214,106 +216,149 @@ class CameraEngine(
     qualityOption: VideoQualityOption,
     fpsOption: TargetFpsOption,
     disableSystemEis: Boolean,
-    onBound: (hasTorch: Boolean, exposureRange: IntRange, exposureIndex: Int, activeRes: Size) -> Unit,
+    onBound: (
+      hasTorch: Boolean,
+      exposureRange: IntRange,
+      exposureIndex: Int,
+      activeRes: Size,
+      fallbackNote: String?,
+    ) -> Unit,
     onError: (String) -> Unit,
   ) {
     val provider = cameraProvider ?: return
-    try {
-      provider.unbindAll()
-
-      val cameraSelector =
-        CameraSelector.Builder()
-          .addCameraFilter(
-            CameraFilter { cameraInfos ->
-              val match =
-                cameraInfos.filter { info ->
-                  Camera2CameraInfo.from(info).cameraId == lens.id
-                }
-              if (match.isNotEmpty()) match else cameraInfos.take(1)
-            }
-          )
-          .build()
-
-      // Resolve best FPS range available on this specific camera lens
-      val targetCameraInfo =
-        provider.availableCameraInfos.firstOrNull {
-          Camera2CameraInfo.from(it).cameraId == lens.id
-        } ?: provider.availableCameraInfos.firstOrNull()
-
-      val bestFpsRange = chooseFpsRange(targetCameraInfo, fpsOption.fps)
-
-      val previewBuilder = Preview.Builder()
-      applyCamera2Tuning(previewBuilder, bestFpsRange, disableSystemEis)
-      val preview = previewBuilder.build().also { it.setSurfaceProvider(surfaceProvider) }
-      previewUseCase = preview
-
-      val desiredQuality =
-        when (qualityOption) {
-          VideoQualityOption.UHD_4K ->
-            if (lens.supports4k) Quality.UHD else Quality.FHD
-          VideoQualityOption.FHD_1080 -> Quality.FHD
-        }
-
-      val qualitySelector =
-        QualitySelector.from(
-          desiredQuality,
-          FallbackStrategy.higherQualityOrLowerThan(Quality.FHD),
+    val cameraSelector =
+      CameraSelector.Builder()
+        .addCameraFilter(
+          CameraFilter { cameraInfos ->
+            val match =
+              cameraInfos.filter { info ->
+                Camera2CameraInfo.from(info).cameraId == lens.id
+              }
+            if (match.isNotEmpty()) match else cameraInfos.take(1)
+          }
         )
+        .build()
 
-      val recorder = Recorder.Builder().setQualitySelector(qualitySelector).build()
-      val videoBuilder = VideoCapture.Builder(recorder)
-      applyCamera2Tuning(videoBuilder, bestFpsRange, disableSystemEis)
-      val videoCap = videoBuilder.build()
-      videoCapture = videoCap
+    val targetCameraInfo =
+      provider.availableCameraInfos.firstOrNull {
+        Camera2CameraInfo.from(it).cameraId == lens.id
+      } ?: provider.availableCameraInfos.firstOrNull()
 
-      val effect =
-        surfaceProcessor.createCameraEffect { throwable ->
-          Log.e(TAG, "CameraEffect error", throwable)
-        }
-
-      val useCaseGroupBuilder =
-        UseCaseGroup.Builder()
-          .addUseCase(preview)
-          .addUseCase(videoCap)
-          .addEffect(effect)
-
-      if (viewPort != null) {
-        useCaseGroupBuilder.setViewPort(viewPort)
+    val bestFpsRange = chooseFpsRange(targetCameraInfo, fpsOption.fps)
+    val desiredQuality =
+      when (qualityOption) {
+        VideoQualityOption.UHD_4K ->
+          if (lens.supports4k) Quality.UHD else Quality.FHD
+        VideoQualityOption.FHD_1080 -> Quality.FHD
       }
+    val resolvedSize =
+      if (desiredQuality == Quality.UHD) Size(3840, 2160) else Size(1920, 1080)
 
-      val camera =
-        provider.bindToLifecycle(
-          lifecycleOwner,
-          cameraSelector,
-          useCaseGroupBuilder.build(),
-        )
-      boundCamera = camera
+    data class BindAttempt(
+      val useGpuEffect: Boolean,
+      val useCamera2Tuning: Boolean,
+      val fallbackNote: String?,
+    )
 
-      // Engage Xiaomi 14 / logical multi-camera 0.6x Ultra-Wide zoom ratio if needed
-      if (lens.logicalZoomRatio != 1.0f) {
-        camera.cameraControl.setZoomRatio(lens.logicalZoomRatio)
-      }
-
-      val expState = camera.cameraInfo.exposureState
-      val expRange =
-        if (expState.isExposureCompensationSupported) {
-          expState.exposureCompensationRange.lower..expState.exposureCompensationRange.upper
-        } else {
-          0..0
-        }
-      val resolvedSize =
-        if (desiredQuality == Quality.UHD) Size(3840, 2160) else Size(1920, 1080)
-
-      onBound(
-        camera.cameraInfo.hasFlashUnit(),
-        expRange,
-        expState.exposureCompensationIndex,
-        resolvedSize,
+    val attempts =
+      listOf(
+        BindAttempt(useGpuEffect = true, useCamera2Tuning = true, fallbackNote = null),
+        BindAttempt(useGpuEffect = true, useCamera2Tuning = false, fallbackNote = null),
+        BindAttempt(
+          useGpuEffect = false,
+          useCamera2Tuning = false,
+          fallbackNote = "Standard Camera Fallback (GPU effect unsupported on this lens)",
+        ),
       )
-    } catch (e: Exception) {
-      Log.e(TAG, "bindCamera failed", e)
-      onError(e.message ?: "Failed to bind camera")
+
+    var lastException: Exception? = null
+    for (attempt in attempts) {
+      try {
+        provider.unbindAll()
+
+        val previewBuilder = Preview.Builder()
+        if (attempt.useCamera2Tuning) {
+          applyCamera2Tuning(previewBuilder, bestFpsRange, disableSystemEis)
+        }
+        val preview = previewBuilder.build().also { it.setSurfaceProvider(surfaceProvider) }
+        previewUseCase = preview
+
+        val qualitySelector =
+          QualitySelector.from(
+            desiredQuality,
+            FallbackStrategy.higherQualityOrLowerThan(Quality.FHD),
+          )
+
+        val recorder = Recorder.Builder().setQualitySelector(qualitySelector).build()
+        val videoBuilder = VideoCapture.Builder(recorder)
+        if (attempt.useCamera2Tuning) {
+          applyCamera2Tuning(videoBuilder, bestFpsRange, disableSystemEis)
+        }
+        val videoCap = videoBuilder.build()
+        videoCapture = videoCap
+
+        val useCaseGroupBuilder =
+          UseCaseGroup.Builder()
+            .addUseCase(preview)
+            .addUseCase(videoCap)
+
+        var effectAttached = false
+        if (attempt.useGpuEffect) {
+          val effect =
+            surfaceProcessor.createCameraEffect { throwable ->
+              Log.e(TAG, "CameraEffect runtime error", throwable)
+            }
+          if (effect != null) {
+            useCaseGroupBuilder.addEffect(effect)
+            effectAttached = true
+          }
+        }
+
+        if (viewPort != null) {
+          useCaseGroupBuilder.setViewPort(viewPort)
+        }
+
+        val camera =
+          provider.bindToLifecycle(
+            lifecycleOwner,
+            cameraSelector,
+            useCaseGroupBuilder.build(),
+          )
+        boundCamera = camera
+
+        if (lens.logicalZoomRatio != 1.0f) {
+          runCatching { camera.cameraControl.setZoomRatio(lens.logicalZoomRatio) }
+        }
+
+        val expState = camera.cameraInfo.exposureState
+        val expRange =
+          if (expState.isExposureCompensationSupported) {
+            expState.exposureCompensationRange.lower..expState.exposureCompensationRange.upper
+          } else {
+            0..0
+          }
+        val note =
+          if (!effectAttached && attempt.useGpuEffect) {
+            "Standard Camera Fallback (OpenGL unavailable)"
+          } else {
+            attempt.fallbackNote
+          }
+
+        onBound(
+          camera.cameraInfo.hasFlashUnit(),
+          expRange,
+          expState.exposureCompensationIndex,
+          resolvedSize,
+          note,
+        )
+        return
+      } catch (e: Exception) {
+        lastException = e
+        Log.w(TAG, "bindCamera attempt failed (gpu=${attempt.useGpuEffect}, c2=${attempt.useCamera2Tuning})", e)
+      }
     }
+
+    onError(lastException?.message ?: "Failed to bind camera")
   }
 
   @OptIn(ExperimentalCamera2Interop::class)

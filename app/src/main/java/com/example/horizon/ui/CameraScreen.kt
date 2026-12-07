@@ -181,11 +181,15 @@ fun CameraScreen(viewModel: CameraViewModel) {
     AndroidView(
       factory = { ctx ->
         PreviewView(ctx).apply {
-          implementationMode = PreviewView.ImplementationMode.PERFORMANCE
+          implementationMode = PreviewView.ImplementationMode.COMPATIBLE
           scaleType = PreviewView.ScaleType.FILL_CENTER
-          post {
-            display?.let { viewModel.updateDisplayRotation(it.rotation) }
-            viewModel.bindPreview(lifecycleOwner, surfaceProvider, viewPort)
+          var hasBoundOnce = false
+          addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+            if (!hasBoundOnce && right - left > 0 && bottom - top > 0) {
+              hasBoundOnce = true
+              display?.let { viewModel.updateDisplayRotation(it.rotation) }
+              viewModel.bindPreview(lifecycleOwner, surfaceProvider, viewPort)
+            }
           }
           previewViewRef = this
         }

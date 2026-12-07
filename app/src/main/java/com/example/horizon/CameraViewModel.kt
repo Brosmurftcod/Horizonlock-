@@ -133,7 +133,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
       qualityOption = state.qualityOption,
       fpsOption = state.fpsOption,
       disableSystemEis = state.disableSystemEis,
-      onBound = { hasTorch, expRange, expIndex, activeRes ->
+      onBound = { hasTorch, expRange, expIndex, activeRes, fallbackNote ->
         _uiState.update {
           it.copy(
             isCameraReady = true,
@@ -143,6 +143,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             exposureIndex = expIndex,
             activeResolution = activeRes,
             cameraError = null,
+            statusBanner = fallbackNote ?: it.statusBanner,
           )
         }
       },

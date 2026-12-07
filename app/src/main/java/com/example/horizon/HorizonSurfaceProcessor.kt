@@ -55,7 +55,11 @@ class HorizonSurfaceProcessor(
     private const val FRAGMENT_SHADER =
       """
       #extension GL_OES_EGL_image_external : require
+      #ifdef GL_FRAGMENT_PRECISION_HIGH
       precision highp float;
+      #else
+      precision mediump float;
+      #endif
       varying vec2 vTexCoord;
       uniform samplerExternalOES sTexture;
       void main() {
@@ -93,10 +97,10 @@ class HorizonSurfaceProcessor(
   private val glHandler = Handler(glThread.looper)
   val glExecutor: Executor = Executor { runnable -> glHandler.post(runnable) }
 
-  private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
-  private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+  private var eglDisplay: EGLDisplay? = null
+  private var eglContext: EGLContext? = null
   private var eglConfig: EGLConfig? = null
-  private var pbufferSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+  private var pbufferSurface: EGLSurface? = null
 
   private var programId = 0
   private var aPositionLoc = -1
@@ -121,15 +125,18 @@ class HorizonSurfaceProcessor(
   private val tempMatrixB = FloatArray(16)
 
   @Volatile private var isReleased = false
+  @Volatile var isGlHealthy: Boolean = false
+    private set
   @Volatile private var horizonMode: HorizonMode = HorizonMode.LOCK_360
   @Volatile private var cropStrategy: CropStrategy = CropStrategy.CONSTANT_ACTION
   @Volatile private var mirrorFlip: Boolean = false
   @Volatile private var isFrontCamera: Boolean = false
 
   @Volatile var onFrameProcessed: ((Size) -> Unit)? = null
+  @Volatile var onGlError: ((String) -> Unit)? = null
 
   init {
-    glHandler.post { initGl() }
+    glHandler.post { initGlSafe() }
   }
 
   fun updateProcessingOptions(
@@ -144,7 +151,21 @@ class HorizonSurfaceProcessor(
     this.isFrontCamera = isFrontCamera
   }
 
-  fun createCameraEffect(onError: (Throwable) -> Unit): CameraEffect {
+  private fun hasValidDisplay(): Boolean =
+    eglDisplay != null && eglDisplay != EGL14.EGL_NO_DISPLAY
+
+  private fun hasValidContext(): Boolean =
+    eglContext != null && eglContext != EGL14.EGL_NO_CONTEXT
+
+  private fun hasValidPbuffer(): Boolean =
+    pbufferSurface != null && pbufferSurface != EGL14.EGL_NO_SURFACE
+
+  fun createCameraEffect(onError: (Throwable) -> Unit): CameraEffect? {
+    if (!isGlHealthy && !hasValidDisplay()) {
+      // Wait briefly if GL init is still finishing on startup thread, otherwise let caller inspect
+      runCatching { Thread.sleep(25L) }
+    }
+    if (!isGlHealthy) return null
     return object :
       CameraEffect(
         PREVIEW or VIDEO_CAPTURE,
@@ -164,27 +185,37 @@ class HorizonSurfaceProcessor(
         request.willNotProvideSurface()
         return@post
       }
-      ensureGlReady()
+      try {
+        ensureGlReady()
+        if (!isGlHealthy || oesTextureId == -1) {
+          request.willNotProvideSurface()
+          return@post
+        }
 
-      inputSurfaceTexture?.setOnFrameAvailableListener(null)
-      inputSurface?.release()
-      inputSurfaceTexture?.release()
+        inputSurfaceTexture?.setOnFrameAvailableListener(null)
+        inputSurface?.release()
+        inputSurfaceTexture?.release()
 
-      inputSize = request.resolution
-      val st = SurfaceTexture(oesTextureId).apply {
-        setDefaultBufferSize(request.resolution.width, request.resolution.height)
-      }
-      val surface = Surface(st)
-      inputSurfaceTexture = st
-      inputSurface = surface
+        inputSize = request.resolution
+        val st = SurfaceTexture(oesTextureId).apply {
+          setDefaultBufferSize(request.resolution.width, request.resolution.height)
+        }
+        val surface = Surface(st)
+        inputSurfaceTexture = st
+        inputSurface = surface
 
-      st.setOnFrameAvailableListener({ renderCurrentFrame() }, glHandler)
+        st.setOnFrameAvailableListener({ renderCurrentFrameSafe() }, glHandler)
 
-      request.provideSurface(surface, glExecutor) {
-        surface.release()
-        st.release()
-        if (inputSurface === surface) inputSurface = null
-        if (inputSurfaceTexture === st) inputSurfaceTexture = null
+        request.provideSurface(surface, glExecutor) {
+          surface.release()
+          st.release()
+          if (inputSurface === surface) inputSurface = null
+          if (inputSurfaceTexture === st) inputSurfaceTexture = null
+        }
+      } catch (t: Throwable) {
+        Log.e(TAG, "onInputSurface failed", t)
+        request.willNotProvideSurface()
+        onGlError?.invoke(t.message ?: "GPU input surface error")
       }
     }
   }
@@ -199,34 +230,45 @@ class HorizonSurfaceProcessor(
         surfaceOutput.close()
         return@post
       }
-      ensureGlReady()
-      val surface =
-        surfaceOutput.getSurface(glExecutor) {
-          removeOutputTarget(surfaceOutput)
+      try {
+        ensureGlReady()
+        val surface =
+          surfaceOutput.getSurface(glExecutor) {
+            removeOutputTarget(surfaceOutput)
+          }
+        val display = eglDisplay
+        val config = eglConfig
+        if (!isGlHealthy || config == null || display == null || display == EGL14.EGL_NO_DISPLAY || !surface.isValid) {
+          surfaceOutput.close()
+          return@post
         }
-      val config = eglConfig
-      if (config == null || eglDisplay == EGL14.EGL_NO_DISPLAY) {
-        surfaceOutput.close()
-        return@post
+        val attribList = intArrayOf(EGL14.EGL_NONE)
+        val eglSurface =
+          EGL14.eglCreateWindowSurface(display, config, surface, attribList, 0)
+        if (eglSurface == null || eglSurface == EGL14.EGL_NO_SURFACE) {
+          Log.e(TAG, "Failed to create EGLSurface for output")
+          surfaceOutput.close()
+          return@post
+        }
+        outputTargets[surfaceOutput] =
+          OutputTarget(surfaceOutput, surface, eglSurface, surfaceOutput.size)
+      } catch (t: Throwable) {
+        Log.e(TAG, "onOutputSurface failed", t)
+        runCatching { surfaceOutput.close() }
       }
-      val attribList = intArrayOf(EGL14.EGL_NONE)
-      val eglSurface =
-        EGL14.eglCreateWindowSurface(eglDisplay, config, surface, attribList, 0)
-      if (eglSurface == null || eglSurface == EGL14.EGL_NO_SURFACE) {
-        Log.e(TAG, "Failed to create EGLSurface for output")
-        surfaceOutput.close()
-        return@post
-      }
-      outputTargets[surfaceOutput] =
-        OutputTarget(surfaceOutput, surface, eglSurface, surfaceOutput.size)
     }
   }
 
   private fun removeOutputTarget(surfaceOutput: SurfaceOutput) {
     val target = outputTargets.remove(surfaceOutput)
-    if (target != null && eglDisplay != EGL14.EGL_NO_DISPLAY) {
-      EGL14.eglMakeCurrent(eglDisplay, pbufferSurface, pbufferSurface, eglContext)
-      EGL14.eglDestroySurface(eglDisplay, target.eglSurface)
+    val display = eglDisplay
+    val context = eglContext
+    val pbuffer = pbufferSurface
+    if (target != null && display != null && display != EGL14.EGL_NO_DISPLAY) {
+      if (pbuffer != null && pbuffer != EGL14.EGL_NO_SURFACE && context != null && context != EGL14.EGL_NO_CONTEXT) {
+        EGL14.eglMakeCurrent(display, pbuffer, pbuffer, context)
+      }
+      EGL14.eglDestroySurface(display, target.eglSurface)
     }
     surfaceOutput.close()
   }
@@ -235,9 +277,10 @@ class HorizonSurfaceProcessor(
     if (isReleased) return
     isReleased = true
     glHandler.post {
+      val display = eglDisplay
       outputTargets.values.toList().forEach { target ->
-        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
-          EGL14.eglDestroySurface(eglDisplay, target.eglSurface)
+        if (display != null && display != EGL14.EGL_NO_DISPLAY) {
+          EGL14.eglDestroySurface(display, target.eglSurface)
         }
         target.surfaceOutput.close()
       }
@@ -257,37 +300,50 @@ class HorizonSurfaceProcessor(
         GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
         oesTextureId = -1
       }
-      if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+      if (display != null && display != EGL14.EGL_NO_DISPLAY) {
         EGL14.eglMakeCurrent(
-          eglDisplay,
+          display,
           EGL14.EGL_NO_SURFACE,
           EGL14.EGL_NO_SURFACE,
           EGL14.EGL_NO_CONTEXT,
         )
-        if (pbufferSurface != EGL14.EGL_NO_SURFACE) {
-          EGL14.eglDestroySurface(eglDisplay, pbufferSurface)
-          pbufferSurface = EGL14.EGL_NO_SURFACE
+        val pbuffer = pbufferSurface
+        if (pbuffer != null && pbuffer != EGL14.EGL_NO_SURFACE) {
+          EGL14.eglDestroySurface(display, pbuffer)
         }
-        if (eglContext != EGL14.EGL_NO_CONTEXT) {
-          EGL14.eglDestroyContext(eglDisplay, eglContext)
-          eglContext = EGL14.EGL_NO_CONTEXT
+        pbufferSurface = null
+        val context = eglContext
+        if (context != null && context != EGL14.EGL_NO_CONTEXT) {
+          EGL14.eglDestroyContext(display, context)
         }
-        EGL14.eglTerminate(eglDisplay)
-        eglDisplay = EGL14.EGL_NO_DISPLAY
+        eglContext = null
+        EGL14.eglTerminate(display)
+        eglDisplay = null
       }
       glThread.quitSafely()
     }
   }
 
   private fun ensureGlReady() {
-    if (eglDisplay == EGL14.EGL_NO_DISPLAY) {
+    if (!hasValidDisplay() || !isGlHealthy) {
+      initGlSafe()
+    }
+  }
+
+  private fun initGlSafe() {
+    try {
       initGl()
+    } catch (t: Throwable) {
+      isGlHealthy = false
+      Log.e(TAG, "GPU GL init failed; falling back safely", t)
+      onGlError?.invoke(t.message ?: "OpenGL ES unavailable")
     }
   }
 
   private fun initGl() {
+    if (isGlHealthy && hasValidDisplay()) return
     val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-    if (display == EGL14.EGL_NO_DISPLAY) {
+    if (display == null || display == EGL14.EGL_NO_DISPLAY) {
       Log.e(TAG, "Unable to get EGLDisplay")
       return
     }
@@ -298,7 +354,7 @@ class HorizonSurfaceProcessor(
     }
     eglDisplay = display
 
-    val configAttribs =
+    val recordableAttribs =
       intArrayOf(
         EGL14.EGL_RED_SIZE, 8,
         EGL14.EGL_GREEN_SIZE, 8,
@@ -308,9 +364,23 @@ class HorizonSurfaceProcessor(
         EGL_RECORDABLE_ANDROID, 1,
         EGL14.EGL_NONE,
       )
+    val fallbackAttribs =
+      intArrayOf(
+        EGL14.EGL_RED_SIZE, 8,
+        EGL14.EGL_GREEN_SIZE, 8,
+        EGL14.EGL_BLUE_SIZE, 8,
+        EGL14.EGL_ALPHA_SIZE, 8,
+        EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+        EGL14.EGL_NONE,
+      )
     val configs = arrayOfNulls<EGLConfig>(1)
     val numConfigs = IntArray(1)
-    if (!EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1, numConfigs, 0)) {
+    val chose =
+      EGL14.eglChooseConfig(display, recordableAttribs, 0, configs, 0, 1, numConfigs, 0) &&
+        numConfigs[0] > 0 ||
+        (EGL14.eglChooseConfig(display, fallbackAttribs, 0, configs, 0, 1, numConfigs, 0) &&
+          numConfigs[0] > 0)
+    if (!chose) {
       Log.e(TAG, "Unable to choose EGLConfig")
       return
     }
@@ -320,15 +390,20 @@ class HorizonSurfaceProcessor(
     val contextAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
     val context =
       EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
-    if (context == EGL14.EGL_NO_CONTEXT) {
+    if (context == null || context == EGL14.EGL_NO_CONTEXT) {
       Log.e(TAG, "Unable to create EGLContext")
       return
     }
     eglContext = context
 
     val pbufferAttribs = intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE)
-    pbufferSurface = EGL14.eglCreatePbufferSurface(display, config, pbufferAttribs, 0)
-    EGL14.eglMakeCurrent(display, pbufferSurface, pbufferSurface, context)
+    val pbuffer = EGL14.eglCreatePbufferSurface(display, config, pbufferAttribs, 0)
+    if (pbuffer == null || pbuffer == EGL14.EGL_NO_SURFACE) {
+      Log.e(TAG, "Unable to create pbuffer surface")
+      return
+    }
+    pbufferSurface = pbuffer
+    EGL14.eglMakeCurrent(display, pbuffer, pbuffer, context)
 
     programId = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
     aPositionLoc = GLES20.glGetAttribLocation(programId, "aPosition")
@@ -377,14 +452,32 @@ class HorizonSurfaceProcessor(
           put(QUAD_TEX_COORDS)
           position(0)
         }
+    isGlHealthy = true
+  }
+
+  private fun renderCurrentFrameSafe() {
+    try {
+      renderCurrentFrame()
+    } catch (t: Throwable) {
+      Log.w(TAG, "renderCurrentFrame failed", t)
+    }
   }
 
   private fun renderCurrentFrame() {
-    if (isReleased) return
+    if (isReleased || !isGlHealthy) return
     val st = inputSurfaceTexture ?: return
-    if (eglDisplay == EGL14.EGL_NO_DISPLAY || eglContext == EGL14.EGL_NO_CONTEXT) return
+    val display = eglDisplay
+    val context = eglContext
+    val pbuffer = pbufferSurface
+    if (
+      display == null || display == EGL14.EGL_NO_DISPLAY ||
+      context == null || context == EGL14.EGL_NO_CONTEXT ||
+      pbuffer == null || pbuffer == EGL14.EGL_NO_SURFACE
+    ) {
+      return
+    }
 
-    EGL14.eglMakeCurrent(eglDisplay, pbufferSurface, pbufferSurface, eglContext)
+    EGL14.eglMakeCurrent(display, pbuffer, pbuffer, context)
     try {
       st.updateTexImage()
     } catch (e: RuntimeException) {
@@ -407,7 +500,11 @@ class HorizonSurfaceProcessor(
     var reportedSize = inputSize
 
     for (target in outputTargets.values.toList()) {
-      if (!EGL14.eglMakeCurrent(eglDisplay, target.eglSurface, target.eglSurface, eglContext)) {
+      if (!target.surface.isValid) {
+        removeOutputTarget(target.surfaceOutput)
+        continue
+      }
+      if (!EGL14.eglMakeCurrent(display, target.eglSurface, target.eglSurface, context)) {
         continue
       }
       val outW = target.size.width.coerceAtLeast(1)
@@ -459,8 +556,8 @@ class HorizonSurfaceProcessor(
       GLES20.glDisableVertexAttribArray(aPositionLoc)
       GLES20.glDisableVertexAttribArray(aTexCoordLoc)
 
-      EGLExt.eglPresentationTimeANDROID(eglDisplay, target.eglSurface, frameTimestampNs)
-      EGL14.eglSwapBuffers(eglDisplay, target.eglSurface)
+      EGLExt.eglPresentationTimeANDROID(display, target.eglSurface, frameTimestampNs)
+      EGL14.eglSwapBuffers(display, target.eglSurface)
     }
 
     sensorEngine.updateLatestCropScale(reportedCropScale)

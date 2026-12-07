@@ -104,11 +104,19 @@ class HorizonSensorEngine(context: Context) : SensorEventListener {
     sensorHandler = handler
     rateWindowStartNs = SystemClock.elapsedRealtimeNanos()
 
-    rotationSensor?.let {
-      sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST, handler)
-    }
-    gyroSensor?.let {
-      sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST, handler)
+    rotationSensor?.let { registerSensorSafely(it, handler) }
+    gyroSensor?.let { registerSensorSafely(it, handler) }
+  }
+
+  private fun registerSensorSafely(sensor: Sensor, handler: Handler) {
+    try {
+      sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_FASTEST, handler)
+    } catch (_: SecurityException) {
+      runCatching {
+        sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME, handler)
+      }
+    } catch (_: Exception) {
+      // Ignore unsupported sensor registration on stripped devices/emulators
     }
   }
 
