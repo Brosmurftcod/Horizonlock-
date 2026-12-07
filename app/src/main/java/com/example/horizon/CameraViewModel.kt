@@ -135,6 +135,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
       qualityOption = state.qualityOption,
       fpsOption = state.fpsOption,
       disableSystemEis = state.disableSystemEis,
+      antiGhostEnabled = state.antiGhostEnabled,
       strictLensIsolation = state.strictLensIsolation,
       onBound = { hasTorch, expRange, expIndex, activeRes, fallbackNote ->
         _uiState.update {
@@ -231,9 +232,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     rebindIfPossible()
   }
 
-  fun setCropStrategy(strategy: CropStrategy) {
-    _uiState.update { it.copy(cropStrategy = strategy) }
-    syncProcessorConfig()
+  fun toggleAntiGhost() {
+    if (_uiState.value.isRecording) return
+    val next = !_uiState.value.antiGhostEnabled
+    _uiState.update {
+      it.copy(
+        antiGhostEnabled = next,
+        statusBanner =
+          if (next) "Anti-Ghost ON: Fast Shutter + Off TNR"
+          else "Anti-Ghost OFF: Low-Light Bright AE",
+      )
+    }
+    rebindIfPossible()
   }
 
   fun setGyroLeadMs(ms: Float) {
@@ -355,7 +365,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     )
     surfaceProcessor.updateProcessingOptions(
       mode = s.horizonMode,
-      cropStrategy = s.cropStrategy,
       smartEisEnabled = s.smartEisEnabled,
       mirrorFlip = s.mirrorFlip,
       isFrontCamera = s.selectedLens?.isFront == true,

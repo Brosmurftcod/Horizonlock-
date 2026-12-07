@@ -14,8 +14,8 @@ import kotlin.math.tan
 import kotlin.math.tanh
 
 /**
- * Unit quaternion + 3D rotational homography (H = K * R * K^-1) + Quaternion One-Euro filter math
- * for flagship-grade smartphone EIS and minimal-crop 360-degree Horizon Lock.
+ * Unit quaternion + 3D rotational homography (H = K * R * K^-1) + Quaternion One-Euro filter +
+ * 2nd-Order Butterworth Biquad LPF math for 500Hz EIS and constant mode-matched Horizon Lock.
  */
 data class Quat(val w: Float, val x: Float, val y: Float, val z: Float) {
 
@@ -112,11 +112,11 @@ data class Quat(val w: Float, val x: Float, val y: Float, val z: Float) {
 
 /**
  * Speed-adaptive One-Euro filter operating directly on SO(3) unit quaternions using shortest-arc
- * SLERP interpolation. Suppresses micro-jitter when held steady while eliminating elastic lag on fast pans.
+ * SLERP interpolation. Suppresses micro-jitter when held steady while eliminating lag on fast pans.
  */
 class QuaternionOneEuroFilter(
-  @Volatile var minCutoffHz: Float = 0.72f,
-  @Volatile var beta: Float = 0.042f,
+  @Volatile var minCutoffHz: Float = 0.78f,
+  @Volatile var beta: Float = 0.048f,
   @Volatile var dCutoffHz: Float = 1.0f,
 ) {
   private var qPrev: Quat = Quat.IDENTITY
@@ -161,6 +161,53 @@ class QuaternionOneEuroFilter(
   private fun alpha(dt: Float, cutoffHz: Float): Float {
     val tau = 1f / (HorizonMath.TWO_PI * cutoffHz.coerceAtLeast(0.01f))
     return (dt / (dt + tau)).coerceIn(0f, 1f)
+  }
+}
+
+/**
+ * Real-time 2nd-order Butterworth Biquad low-pass filter (-12 dB/octave stop-band attenuation)
+ * implemented in Transposed Direct Form II for zero-ringing micro-tremor suppression at 500Hz.
+ */
+class BiquadLowPassFilter(
+  @Volatile private var cutoffHz: Float = 6.2f,
+  private val q: Float = 0.70710678f,
+) {
+  private var z1 = 0f
+  private var z2 = 0f
+  private var initialized = false
+
+  fun setCutoffHz(cutoffHz: Float) {
+    this.cutoffHz = cutoffHz.coerceIn(0.5f, 40f)
+  }
+
+  fun reset(value: Float = 0f) {
+    z1 = value
+    z2 = 0f
+    initialized = false
+  }
+
+  fun filter(input: Float, dtSec: Float): Float {
+    if (!initialized || dtSec <= 0f || dtSec > 0.1f) {
+      z1 = 0f
+      z2 = 0f
+      initialized = true
+      return input
+    }
+    val sampleRateHz = (1f / dtSec).coerceIn(30f, 1200f)
+    val fc = cutoffHz.coerceAtMost(0.42f * sampleRateHz)
+    val k = tan((PI * fc / sampleRateHz)).toFloat()
+    val k2 = k * k
+    val norm = 1f / (1f + k / q + k2)
+    val b0 = k2 * norm
+    val b1 = 2f * b0
+    val b2 = b0
+    val a1 = 2f * (k2 - 1f) * norm
+    val a2 = (1f - k / q + k2) * norm
+
+    val out = b0 * input + z1
+    z1 = b1 * input - a1 * out + z2
+    z2 = b2 * input - a2 * out
+    return out
   }
 }
 
@@ -216,9 +263,6 @@ object HorizonMath {
     return tanh(normalized.toDouble()).toFloat() * maxAbs
   }
 
-  /**
-   * Computes relative axis-angle rotation vector (rx, ry, rz) in body frame taking [qRef] -> [qRaw].
-   */
   fun extractBodyAxisAngleDelta(qRef: Quat, qRaw: Quat): Triple<Float, Float, Float> {
     var delta = qRef.conjugate() * qRaw
     if (delta.w < 0f) {
@@ -231,17 +275,13 @@ object HorizonMath {
     return Triple(delta.x * scale, delta.y * scale, delta.z * scale)
   }
 
-  /**
-   * Computes the exact angular stabilization budget (radians) that fits inside [eisMarginUv]
-   * given the camera's horizontal FOV and aspect ratio.
-   */
   fun maxEisAngleForMarginRad(
     horizontalFovDeg: Float,
     eisMarginUv: Float,
     outWidth: Float = 1080f,
     outHeight: Float = 1920f,
   ): Pair<Float, Float> {
-    val margin = eisMarginUv.coerceIn(0f, 0.14f)
+    val margin = eisMarginUv.coerceIn(0f, 0.12f)
     if (margin <= 0f) return 0f to 0f
     val halfTan = tan(Math.toRadians((horizontalFovDeg.coerceIn(30f, 145f) / 2.0))).toFloat()
     val fu = 0.5f / halfTan
@@ -252,24 +292,24 @@ object HorizonMath {
   }
 
   /**
-   * Computes the minimum isotropic crop scale (>= 1.0) for Horizon Lock + EIS margin.
-   * Under Dynamic Minimal Crop, upright 0° needs only ~1.12x (no excessive 2.4x zoom).
+   * Computes a strict fixed, mode-matched crop scale (zero dynamic crop breathing):
+   * - OFF: 1.00x (or ~1.10x only for slim 3-Axis EIS safety border)
+   * - LEVEL_45: Fixed ~1.45x-1.52x wide framing (zero zoom breathing)
+   * - LOCK_360: Fixed ~2.04x+ exact diagonal bound (zero black borders at all 0°-360° angles)
    */
-  fun computeInscribedCropScale(
+  fun computeFixedModeCropScale(
     sourceWidth: Int,
     sourceHeight: Int,
     targetWidth: Int,
     targetHeight: Int,
-    rollRad: Float,
     mode: HorizonMode,
-    cropStrategy: CropStrategy,
-    maxEisShiftUv: Float = 0f,
+    maxEisMarginUv: Float = 0f,
   ): Float {
     if (sourceWidth <= 0 || sourceHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) {
       return 1.0f
     }
 
-    val eisMargin = maxEisShiftUv.coerceIn(0f, 0.14f)
+    val eisMargin = maxEisMarginUv.coerceIn(0f, 0.10f)
     if (mode == HorizonMode.OFF && eisMargin <= 0f) {
       return 1.0f
     }
@@ -284,43 +324,34 @@ object HorizonMath {
     val fittedH = th / baseFit
 
     val baseHorizonScale =
-      when {
-        mode == HorizonMode.OFF -> 1.0f
-        cropStrategy == CropStrategy.CONSTANT_ACTION -> {
-          if (mode == HorizonMode.LOCK_360) {
-            val diagonal = sqrt(fittedW * fittedW + fittedH * fittedH)
-            val minSourceEdge = minOf(sw, sh)
-            (diagonal / minSourceEdge).coerceAtLeast(1.0f)
-          } else {
-            val maxAngle = Math.toRadians(45.0).toFloat()
-            val c = cos(maxAngle)
-            val s = sin(maxAngle)
-            val reqW = fittedW * c + fittedH * s
-            val reqH = fittedW * s + fittedH * c
-            max(reqW / sw, reqH / sh).coerceAtLeast(1.0f)
-          }
-        }
-        else -> {
-          val c = abs(cos(rollRad))
-          val s = abs(sin(rollRad))
+      when (mode) {
+        HorizonMode.OFF -> 1.0f
+        HorizonMode.LEVEL_45 -> {
+          // Wide fixed ~1.45x action framing cleanly accommodating natural handheld tilts
+          val wideAngle = Math.toRadians(16.0).toFloat()
+          val c = cos(wideAngle)
+          val s = sin(wideAngle)
           val reqW = fittedW * c + fittedH * s
           val reqH = fittedW * s + fittedH * c
-          max(reqW / sw, reqH / sh).coerceAtLeast(1.0f)
+          max(reqW / sw, reqH / sh).coerceAtLeast(1.42f)
+        }
+        HorizonMode.LOCK_360 -> {
+          val diagonal = sqrt(fittedW * fittedW + fittedH * fittedH)
+          val minSourceEdge = minOf(sw, sh)
+          (diagonal / minSourceEdge).coerceAtLeast(1.0f)
         }
       }
 
-    return if (eisMargin > 0f) {
-      (baseHorizonScale / (1f - 2f * eisMargin)).coerceAtLeast(1.0f)
+    // Reserve a crisp EIS margin without bloating 360 lock past ~2.12x
+    val effectiveMargin =
+      if (mode == HorizonMode.LOCK_360) (eisMargin * 0.45f) else eisMargin
+    return if (effectiveMargin > 0f) {
+      (baseHorizonScale / (1f - 2f * effectiveMargin)).coerceAtLeast(1.0f)
     } else {
       baseHorizonScale
     }
   }
 
-  /**
-   * Builds the exact 3x3 OpenGL column-major Homography matrix:
-   *   H = K * (R_y(yawRad) * R_x(pitchRad)) * K^-1 * M_roll_crop_mirror
-   * mapping upright normalized output UV [0..1]^2 -> distortion-corrected sensor UV [0..1]^2.
-   */
   fun buildHomographyColumnMajor(
     outWidth: Float,
     outHeight: Float,
@@ -361,14 +392,12 @@ object HorizonMath {
     val fu = 0.5f / halfTan
     val fv = fu * (w / h)
 
-    // K mapping normalized rays [x, y, 1] -> UV [0..1]
     val kMat =
       floatArrayOf(
         fu, 0f, 0.5f,
         0f, fv, 0.5f,
         0f, 0f, 1f,
       )
-    // K^-1 mapping UV [0..1] -> normalized rays
     val invK =
       floatArrayOf(
         1f / fu, 0f, -0.5f / fu,
@@ -376,7 +405,6 @@ object HorizonMath {
         0f, 0f, 1f,
       )
 
-    // 3D rotation R_eis = R_y(yawRad) * R_x(pitchRad)
     val cx = cos(pitchRad.toDouble()).toFloat()
     val sx = sin(pitchRad.toDouble()).toFloat()
     val cy = cos(yawRad.toDouble()).toFloat()
@@ -397,7 +425,6 @@ object HorizonMath {
     val rEis = mul3x3(ryMat, rxMat)
     val hEis = mul3x3(kMat, mul3x3(rEis, invK))
 
-    // Affine roll + dynamic crop + mirror matrix mapping output UV -> centered sensor UV
     val sInv = 1f / cropScale.coerceAtLeast(1f)
     val mSign = if (mirror) -1f else 1f
     val cr = cos(rollRad.toDouble()).toFloat()
@@ -421,53 +448,11 @@ object HorizonMath {
     return mul3x3(hEis, mRoll)
   }
 
-  /**
-   * Projects a normalized UV point [0..1]^2 through a 3x3 row-major homography matrix.
-   */
   fun projectUv(rowMajor3x3: FloatArray, u: Float, v: Float): Pair<Float, Float> {
     val tx = rowMajor3x3[0] * u + rowMajor3x3[1] * v + rowMajor3x3[2]
     val ty = rowMajor3x3[3] * u + rowMajor3x3[4] * v + rowMajor3x3[5]
     val tz = (rowMajor3x3[6] * u + rowMajor3x3[7] * v + rowMajor3x3[8]).coerceAtLeast(1e-4f)
     return (tx / tz) to (ty / tz)
-  }
-
-  /**
-   * Computes minimum extra crop scale correction (near 1.0) so that perspective-warped homography
-   * corners never leave [0.002, 0.998]^2 under steep 3D pitch/yaw combined with roll.
-   */
-  fun computeHomographySafeCropScale(
-    outWidth: Float,
-    outHeight: Float,
-    horizontalFovDeg: Float,
-    rollRad: Float,
-    pitchRad: Float,
-    yawRad: Float,
-    initialCropScale: Float,
-    mirror: Boolean,
-  ): Float {
-    var scale = initialCropScale.coerceAtLeast(1f)
-    repeat(2) {
-      val h =
-        buildHomographyRowMajor(
-          outWidth,
-          outHeight,
-          horizontalFovDeg,
-          rollRad,
-          pitchRad,
-          yawRad,
-          scale,
-          mirror,
-        )
-      var maxDev = 0f
-      val corners = arrayOf(0f to 0f, 1f to 0f, 0f to 1f, 1f to 1f)
-      for ((u, v) in corners) {
-        val (pu, pv) = projectUv(h, u, v)
-        maxDev = max(maxDev, max(abs(pu - 0.5f), abs(pv - 0.5f)))
-      }
-      if (maxDev <= 0.498f) return scale
-      scale *= (maxDev / 0.496f)
-    }
-    return scale.coerceAtMost(3.2f)
   }
 
   fun mul3x3(a: FloatArray, b: FloatArray): FloatArray {

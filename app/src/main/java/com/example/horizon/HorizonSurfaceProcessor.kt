@@ -23,7 +23,6 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.Executor
-import kotlin.math.max
 
 /**
  * Hardware-accelerated OpenGL ES 2.0 CameraX SurfaceProcessor executing per-pixel 3x3 rotational
@@ -122,13 +121,11 @@ class HorizonSurfaceProcessor(
 
   private val stMatrix = FloatArray(16)
   private val surfaceMatrix = FloatArray(16)
-  private var smoothedDynamicCropScale = 1.12f
 
   @Volatile private var isReleased = false
   @Volatile var isGlHealthy: Boolean = false
     private set
   @Volatile private var horizonMode: HorizonMode = HorizonMode.LOCK_360
-  @Volatile private var cropStrategy: CropStrategy = CropStrategy.DYNAMIC_MAX_FOV
   @Volatile private var smartEisEnabled: Boolean = true
   @Volatile private var mirrorFlip: Boolean = false
   @Volatile private var isFrontCamera: Boolean = false
@@ -143,14 +140,12 @@ class HorizonSurfaceProcessor(
 
   fun updateProcessingOptions(
     mode: HorizonMode,
-    cropStrategy: CropStrategy,
     smartEisEnabled: Boolean,
     mirrorFlip: Boolean,
     isFrontCamera: Boolean,
     horizontalFovDeg: Float,
   ) {
     this.horizonMode = mode
-    this.cropStrategy = cropStrategy
     this.smartEisEnabled = smartEisEnabled
     this.mirrorFlip = mirrorFlip
     this.isFrontCamera = isFrontCamera
@@ -487,7 +482,6 @@ class HorizonSurfaceProcessor(
     val frameTimestampNs = st.timestamp
 
     val mode = horizonMode
-    val strategy = cropStrategy
     val mirror = mirrorFlip
     val comp = sensorEngine.queryCompensatedFrame(frameTimestampNs)
     val signedRollRad = if (isFrontCamera) comp.rollRad else -comp.rollRad
@@ -520,38 +514,15 @@ class HorizonSurfaceProcessor(
 
       target.surfaceOutput.updateTransformMatrix(surfaceMatrix, stMatrix)
 
-      val baseCropScale =
-        HorizonMath.computeInscribedCropScale(
+      val activeCrop =
+        HorizonMath.computeFixedModeCropScale(
           sourceWidth = outW,
           sourceHeight = outH,
           targetWidth = outW,
           targetHeight = outH,
-          rollRad = signedRollRad,
           mode = mode,
-          cropStrategy = strategy,
-          maxEisShiftUv = eisMargin,
+          maxEisMarginUv = eisMargin,
         )
-
-      val exactSafeCrop =
-        HorizonMath.computeHomographySafeCropScale(
-          outWidth = outW.toFloat(),
-          outHeight = outH.toFloat(),
-          horizontalFovDeg = fovDeg,
-          rollRad = signedRollRad,
-          pitchRad = eisPitchRad,
-          yawRad = eisYawRad,
-          initialCropScale = baseCropScale,
-          mirror = mirror,
-        )
-
-      // Smooth release downward without sudden zoom jumps; expand immediately if needed to block borders
-      smoothedDynamicCropScale =
-        if (exactSafeCrop >= smoothedDynamicCropScale) {
-          exactSafeCrop
-        } else {
-          max(exactSafeCrop, smoothedDynamicCropScale + 0.16f * (exactSafeCrop - smoothedDynamicCropScale))
-        }
-      val activeCrop = smoothedDynamicCropScale.coerceAtLeast(1.0f)
       reportedCropScale = activeCrop
 
       val homographyColMajor =

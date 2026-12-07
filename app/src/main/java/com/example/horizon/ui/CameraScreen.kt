@@ -257,6 +257,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
       state = state,
       onToggleMirror = viewModel::toggleMirrorFlip,
       onToggleSmartEis = viewModel::toggleSmartEis,
+      onToggleAntiGhost = viewModel::toggleAntiGhost,
       onToggleHud = viewModel::toggleHorizonHud,
       onToggleTorch = viewModel::toggleTorch,
       onOpenSettings = { viewModel.setShowSettingsSheet(true) },
@@ -310,7 +311,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
         onEisStrengthSelected = viewModel::setEisStrength,
         onToggleMirrorCenterLock = viewModel::toggleMirrorCenterLock,
         onToggleStrictLensIsolation = viewModel::toggleStrictLensIsolation,
-        onCropStrategySelected = viewModel::setCropStrategy,
+        onToggleAntiGhost = viewModel::toggleAntiGhost,
         onGyroLeadChange = viewModel::setGyroLeadMs,
         onQualitySelected = viewModel::setQualityOption,
         onFpsSelected = viewModel::setFpsOption,
@@ -342,6 +343,7 @@ private fun TopTelemetryBar(
   state: CameraUiState,
   onToggleMirror: () -> Unit,
   onToggleSmartEis: () -> Unit,
+  onToggleAntiGhost: () -> Unit,
   onToggleHud: () -> Unit,
   onToggleTorch: () -> Unit,
   onOpenSettings: () -> Unit,
@@ -448,7 +450,7 @@ private fun TopTelemetryBar(
       }
     }
 
-    // Sub-row: Live Roll degree & Spin Velocity + Smart EIS pill + Mirror Center-Lock indicator
+    // Sub-row: Live Roll degree & Spin Velocity + Anti-Ghost pill + Smart EIS pill + Mirror indicator
     Row(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.SpaceBetween,
@@ -457,7 +459,7 @@ private fun TopTelemetryBar(
       val rollText =
         String.format(
           Locale.US,
-          "TILT %+.1f° • SPIN %.0f°/s",
+          "%+.1f° • %.0f°/s",
           state.telemetry.rawRollDeg,
           abs(state.telemetry.angularVelocityDegPerSec),
         )
@@ -467,9 +469,32 @@ private fun TopTelemetryBar(
         color = CyanTelemetry,
       )
       Row(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
+        Box(
+          modifier =
+            Modifier.clip(RoundedCornerShape(10.dp))
+              .background(
+                if (state.antiGhostEnabled) HorizonGold.copy(alpha = 0.22f)
+                else CockpitSurface.copy(alpha = 0.65f)
+              )
+              .border(
+                1.dp,
+                if (state.antiGhostEnabled) HorizonGold else CockpitOutline,
+                RoundedCornerShape(10.dp),
+              )
+              .clickable(enabled = !state.isRecording) { onToggleAntiGhost() }
+              .padding(horizontal = 7.dp, vertical = 4.dp)
+              .testTag("quick_anti_ghost_toggle"),
+        ) {
+          Text(
+            text = if (state.antiGhostEnabled) "ANTI-GHOST" else "LOW-LIGHT",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (state.antiGhostEnabled) HorizonGold else InkSecondary,
+            fontWeight = FontWeight.Bold,
+          )
+        }
         Box(
           modifier =
             Modifier.clip(RoundedCornerShape(10.dp))
@@ -483,15 +508,15 @@ private fun TopTelemetryBar(
                 RoundedCornerShape(10.dp),
               )
               .clickable { onToggleSmartEis() }
-              .padding(horizontal = 8.dp, vertical = 3.dp)
+              .padding(horizontal = 7.dp, vertical = 4.dp)
               .testTag("quick_eis_toggle"),
         ) {
           Text(
             text =
               if (state.smartEisEnabled) {
-                String.format(Locale.US, "3D EIS %.2fx", state.telemetry.cropScale)
+                String.format(Locale.US, "EIS %.2fx", state.telemetry.cropScale)
               } else {
-                String.format(Locale.US, "EIS OFF %.2fx", state.telemetry.cropScale)
+                String.format(Locale.US, "RAW %.2fx", state.telemetry.cropScale)
               },
             style = MaterialTheme.typography.labelSmall,
             color = if (state.smartEisEnabled) EmeraldLock else InkSecondary,
@@ -500,7 +525,7 @@ private fun TopTelemetryBar(
         }
         if (state.mirrorFlip) {
           Text(
-            text = if (state.mirrorCenterLock) "MIRROR • CENTER LOCK" else "MIRROR ON",
+            text = if (state.mirrorCenterLock) "CENTER" else "MIRROR",
             style = MaterialTheme.typography.labelSmall,
             color = if (state.telemetry.isCenterAligned) EmeraldLock else HorizonGold,
             fontWeight = FontWeight.Bold,

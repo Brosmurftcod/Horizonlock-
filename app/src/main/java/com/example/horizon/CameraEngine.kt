@@ -251,6 +251,7 @@ class CameraEngine(
     qualityOption: VideoQualityOption,
     fpsOption: TargetFpsOption,
     disableSystemEis: Boolean,
+    antiGhostEnabled: Boolean,
     strictLensIsolation: Boolean,
     onBound: (
       hasTorch: Boolean,
@@ -280,7 +281,7 @@ class CameraEngine(
         Camera2CameraInfo.from(it).cameraId == lens.id
       } ?: provider.availableCameraInfos.firstOrNull()
 
-    val bestFpsRange = chooseFpsRange(targetCameraInfo, fpsOption.fps)
+    val bestFpsRange = chooseFpsRange(targetCameraInfo, fpsOption.fps, lockMinFps = antiGhostEnabled)
     val desiredQuality =
       when (qualityOption) {
         VideoQualityOption.UHD_4K ->
@@ -330,7 +331,13 @@ class CameraEngine(
             .setResolutionSelector(portraitResSelector)
             .setTargetRotation(Surface.ROTATION_0)
         if (attempt.useCamera2Tuning) {
-          applyCamera2Tuning(previewBuilder, bestFpsRange, disableSystemEis)
+          applyCamera2Tuning(
+            extendable = previewBuilder,
+            cameraInfo = targetCameraInfo,
+            fpsRange = bestFpsRange,
+            disableSystemEis = disableSystemEis,
+            antiGhostEnabled = antiGhostEnabled,
+          )
         }
         val preview = previewBuilder.build().also { it.setSurfaceProvider(surfaceProvider) }
         previewUseCase = preview
@@ -349,7 +356,13 @@ class CameraEngine(
         val videoBuilder =
           VideoCapture.Builder(recorder).setTargetRotation(Surface.ROTATION_0)
         if (attempt.useCamera2Tuning) {
-          applyCamera2Tuning(videoBuilder, bestFpsRange, disableSystemEis)
+          applyCamera2Tuning(
+            extendable = videoBuilder,
+            cameraInfo = targetCameraInfo,
+            fpsRange = bestFpsRange,
+            disableSystemEis = disableSystemEis,
+            antiGhostEnabled = antiGhostEnabled,
+          )
         }
         val videoCap = videoBuilder.build()
         videoCapture = videoCap
@@ -418,16 +431,28 @@ class CameraEngine(
   }
 
   @OptIn(ExperimentalCamera2Interop::class)
-  private fun chooseFpsRange(cameraInfo: CameraInfo?, desiredFps: Int): Range<Int>? {
+  private fun chooseFpsRange(
+    cameraInfo: CameraInfo?,
+    desiredFps: Int,
+    lockMinFps: Boolean,
+  ): Range<Int>? {
     if (cameraInfo == null) return null
     val c2Info = Camera2CameraInfo.from(cameraInfo)
     val ranges =
       c2Info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
         ?: return null
-    val exact = ranges.firstOrNull { it.lower == desiredFps && it.upper == desiredFps }
-    if (exact != null) return exact
-    val upTo = ranges.filter { it.upper == desiredFps }.maxByOrNull { it.lower }
-    if (upTo != null) return upTo
+    if (lockMinFps) {
+      val exact = ranges.firstOrNull { it.lower == desiredFps && it.upper == desiredFps }
+      if (exact != null) return exact
+      val tightUpper = ranges.filter { it.upper == desiredFps }.maxByOrNull { it.lower }
+      if (tightUpper != null) return tightUpper
+    } else {
+      val flexible =
+        ranges.filter { it.upper == desiredFps && it.lower < desiredFps }.minByOrNull { it.lower }
+      if (flexible != null) return flexible
+      val exact = ranges.firstOrNull { it.lower == desiredFps && it.upper == desiredFps }
+      if (exact != null) return exact
+    }
     return ranges.filter { it.upper <= desiredFps }.maxWithOrNull(
       compareBy<Range<Int>> { it.upper }.thenBy { it.lower }
     )
@@ -436,8 +461,10 @@ class CameraEngine(
   @OptIn(ExperimentalCamera2Interop::class)
   private fun <T> applyCamera2Tuning(
     extendable: androidx.camera.core.ExtendableBuilder<T>,
+    cameraInfo: CameraInfo?,
     fpsRange: Range<Int>?,
     disableSystemEis: Boolean,
+    antiGhostEnabled: Boolean,
   ) {
     val ext = Camera2Interop.Extender(extendable)
     if (fpsRange != null) {
@@ -448,6 +475,31 @@ class CameraEngine(
         CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
         CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
       )
+    }
+    if (antiGhostEnabled && cameraInfo != null) {
+      val c2Info = Camera2CameraInfo.from(cameraInfo)
+      val nrModes =
+        c2Info.getCameraCharacteristic(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+      if (nrModes?.contains(CameraMetadata.NOISE_REDUCTION_MODE_FAST) == true) {
+        ext.setCaptureRequestOption(
+          CaptureRequest.NOISE_REDUCTION_MODE,
+          CameraMetadata.NOISE_REDUCTION_MODE_FAST,
+        )
+      } else if (nrModes?.contains(CameraMetadata.NOISE_REDUCTION_MODE_OFF) == true) {
+        ext.setCaptureRequestOption(
+          CaptureRequest.NOISE_REDUCTION_MODE,
+          CameraMetadata.NOISE_REDUCTION_MODE_OFF,
+        )
+      }
+
+      val edgeModes =
+        c2Info.getCameraCharacteristic(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+      if (edgeModes?.contains(CameraMetadata.EDGE_MODE_FAST) == true) {
+        ext.setCaptureRequestOption(
+          CaptureRequest.EDGE_MODE,
+          CameraMetadata.EDGE_MODE_FAST,
+        )
+      }
     }
   }
 

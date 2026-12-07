@@ -35,7 +35,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.horizon.CameraUiState
-import com.example.horizon.CropStrategy
 import com.example.horizon.EisStrength
 import com.example.horizon.SmoothingPreset
 import com.example.horizon.TargetFpsOption
@@ -61,7 +60,7 @@ fun SettingsSheet(
   onEisStrengthSelected: (EisStrength) -> Unit,
   onToggleMirrorCenterLock: () -> Unit,
   onToggleStrictLensIsolation: () -> Unit,
-  onCropStrategySelected: (CropStrategy) -> Unit,
+  onToggleAntiGhost: () -> Unit,
   onGyroLeadChange: (Float) -> Unit,
   onQualitySelected: (VideoQualityOption) -> Unit,
   onFpsSelected: (TargetFpsOption) -> Unit,
@@ -166,27 +165,14 @@ fun SettingsSheet(
         }
       }
 
-      // Crop Strategy
-      SectionHeader("CROP GEOMETRY")
-      FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-      ) {
-        CropStrategy.entries.forEach { strategy ->
-          val selected = state.cropStrategy == strategy
-          FilterChip(
-            selected = selected,
-            onClick = { onCropStrategySelected(strategy) },
-            label = { Text(strategy.label) },
-            modifier = Modifier.testTag("crop_${strategy.name.lowercase()}"),
-            colors =
-              FilterChipDefaults.filterChipColors(
-                selectedContainerColor = CyanTelemetry.copy(alpha = 0.2f),
-                selectedLabelColor = CyanTelemetry,
-              ),
-          )
-        }
-      }
+      ToggleSettingRow(
+        title = "Anti-Ghost Fast Shutter",
+        subtitle = "Locks fast shutter floor & disables multi-frame temporal denoise to eliminate motion trails on quick spins.",
+        checked = state.antiGhostEnabled,
+        enabled = !state.isRecording,
+        testTag = "toggle_anti_ghost",
+        onToggle = onToggleAntiGhost,
+      )
 
       // Gyro Lead Prediction Slider
       Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -335,10 +321,14 @@ fun SettingsSheet(
         DiagnosticLine(
           "GPU 3-Axis EIS",
           if (state.smartEisEnabled) {
-            "${state.eisStrength.shortLabel} (${state.telemetry.eisLoadPercent}% load) • Crop ${String.format(Locale.US, "%.2fx", state.telemetry.cropScale)}"
+            "${state.eisStrength.shortLabel} (${state.telemetry.eisLoadPercent}% load) • Fixed ${String.format(Locale.US, "%.2fx", state.telemetry.cropScale)}"
           } else {
-            "OFF • Crop ${String.format(Locale.US, "%.2fx", state.telemetry.cropScale)}"
+            "OFF • Fixed ${String.format(Locale.US, "%.2fx", state.telemetry.cropScale)}"
           },
+        )
+        DiagnosticLine(
+          "ISP Anti-Ghost",
+          if (state.antiGhostEnabled) "ON (Fast Shutter + No TNR)" else "OFF (Bright Low-Light AE)",
         )
       }
 
