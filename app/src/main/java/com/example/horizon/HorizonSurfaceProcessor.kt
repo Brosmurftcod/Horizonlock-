@@ -22,7 +22,9 @@ import androidx.camera.core.SurfaceRequest
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
 
 /**
  * Hardware-accelerated OpenGL ES 2.0 CameraX SurfaceProcessor executing per-pixel 3x3 rotational
@@ -265,6 +267,59 @@ class HorizonSurfaceProcessor(
       EGL14.eglDestroySurface(display, target.eglSurface)
     }
     surfaceOutput.close()
+  }
+
+  /**
+   * Immediately detaches and releases active input/output GL surfaces so Camera2 HAL can power
+   * down the previous physical camera sensor before opening another lens.
+   */
+  fun closeActiveStreams() {
+    if (isReleased) return
+    val task = Runnable {
+      val display = eglDisplay
+      val context = eglContext
+      val pbuffer = pbufferSurface
+      if (
+        display != null &&
+          display != EGL14.EGL_NO_DISPLAY &&
+          pbuffer != null &&
+          pbuffer != EGL14.EGL_NO_SURFACE &&
+          context != null &&
+          context != EGL14.EGL_NO_CONTEXT
+      ) {
+        EGL14.eglMakeCurrent(display, pbuffer, pbuffer, context)
+      }
+      outputTargets.values.toList().forEach { target ->
+        if (display != null && display != EGL14.EGL_NO_DISPLAY) {
+          EGL14.eglDestroySurface(display, target.eglSurface)
+        }
+        runCatching { target.surfaceOutput.close() }
+      }
+      outputTargets.clear()
+
+      inputSurfaceTexture?.setOnFrameAvailableListener(null)
+      runCatching { inputSurface?.release() }
+      runCatching { inputSurfaceTexture?.release() }
+      inputSurface = null
+      inputSurfaceTexture = null
+    }
+
+    if (Thread.currentThread() === glThread) {
+      task.run()
+    } else {
+      val latch = CountDownLatch(1)
+      val posted =
+        glHandler.post {
+          try {
+            task.run()
+          } finally {
+            latch.countDown()
+          }
+        }
+      if (posted) {
+        runCatching { latch.await(250L, TimeUnit.MILLISECONDS) }
+      }
+    }
   }
 
   fun release() {

@@ -23,6 +23,7 @@ import androidx.camera.core.Camera
 import androidx.camera.core.CameraFilter
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.CameraState
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
@@ -40,11 +41,16 @@ import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.Observer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 import kotlin.math.atan
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Manages CameraX lifecycle binding, discrete Xiaomi 14 ultra-wide lens discovery, strict
@@ -240,6 +246,38 @@ class CameraEngine(
     videoCapture = null
     measuredPreviewFps = 0
     cameraProvider?.unbindAll()
+    surfaceProcessor.closeActiveStreams()
+  }
+
+  /**
+   * Unbinds the current camera and suspends until CameraX reports [CameraState.Type.CLOSED],
+   * ensuring the previous physical lens sensor is genuinely shut down before switching cameras.
+   */
+  suspend fun teardownAndAwaitClosed(timeoutMs: Long = 650L) {
+    val previousCamera = boundCamera
+    unbindAllCameras()
+    if (previousCamera != null) {
+      val stateLiveData = previousCamera.cameraInfo.cameraState
+      if (stateLiveData.value?.type != CameraState.Type.CLOSED) {
+        withTimeoutOrNull(timeoutMs) {
+          suspendCancellableCoroutine<Unit> { cont ->
+            val observer =
+              object : Observer<CameraState> {
+                override fun onChanged(value: CameraState) {
+                  if (value.type == CameraState.Type.CLOSED) {
+                    stateLiveData.removeObserver(this)
+                    if (cont.isActive) cont.resume(Unit)
+                  }
+                }
+              }
+            stateLiveData.observeForever(observer)
+            cont.invokeOnCancellation { stateLiveData.removeObserver(observer) }
+          }
+        }
+      }
+      // Small HAL settle margin so vendor multi-cam ISP releases V4L2 node cleanly
+      delay(45L)
+    }
   }
 
   @OptIn(ExperimentalCamera2Interop::class)

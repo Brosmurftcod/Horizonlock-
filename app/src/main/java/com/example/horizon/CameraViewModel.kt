@@ -184,17 +184,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
       )
     }
 
-    if (current.strictLensIsolation) {
-      // Explicitly close previous sensor stream before opening target lens
-      cameraEngine.unbindAllCameras()
-      lensSwitchJob =
-        viewModelScope.launch {
-          delay(75L)
-          rebindIfPossible()
-        }
-    } else {
-      rebindIfPossible()
-    }
+    // Explicitly power down and await Camera2 CLOSED state on previous sensor before switching
+    lensSwitchJob =
+      viewModelScope.launch {
+        cameraEngine.teardownAndAwaitClosed()
+        rebindIfPossible()
+      }
   }
 
   fun setHorizonMode(mode: HorizonMode) {

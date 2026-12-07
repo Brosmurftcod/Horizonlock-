@@ -1,9 +1,12 @@
 package com.example.horizon.ui
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -31,6 +34,20 @@ fun HorizonHudOverlay(
   focusTapOffset: Offset?,
   modifier: Modifier = Modifier,
 ) {
+  val motion = rememberMotionSpecs()
+  val focusScale = remember { Animatable(1.35f) }
+  val focusAlpha = remember { Animatable(0f) }
+
+  LaunchedEffect(focusTapOffset) {
+    if (focusTapOffset != null) {
+      focusScale.snapTo(1.38f)
+      focusAlpha.snapTo(1f)
+      focusScale.animateTo(1.0f, animationSpec = motion.pressSpring())
+    } else {
+      focusAlpha.animateTo(0f, animationSpec = motion.fluidSpring())
+    }
+  }
+
   Box(modifier = modifier.fillMaxSize()) {
     Canvas(modifier = Modifier.fillMaxSize()) {
       val w = size.width
@@ -56,7 +73,6 @@ fun HorizonHudOverlay(
         val cornerLen = 16.dp.toPx()
         val bracketStroke = 2.2.dp.toPx()
 
-        // Vertical optical centerline ticks
         drawLine(
           color = targetColor.copy(alpha = 0.45f),
           start = Offset(cx, cy - boxHalfH - 12.dp.toPx()),
@@ -72,7 +88,6 @@ fun HorizonHudOverlay(
           cap = StrokeCap.Round,
         )
 
-        // Four corner L-brackets locking mirror reflection centered
         val corners =
           listOf(
             Offset(cx - boxHalfW, cy - boxHalfH) to (1f to 1f),
@@ -108,7 +123,6 @@ fun HorizonHudOverlay(
             else -> Color.White.copy(alpha = 0.7f)
           }
 
-        // Fixed locked-horizon horizontal reference ticks (always level!)
         val innerGap = 24.dp.toPx()
         val wingLen = 44.dp.toPx()
         val fixedStroke = 2.dp.toPx()
@@ -127,8 +141,6 @@ fun HorizonHudOverlay(
           cap = StrokeCap.Round,
         )
 
-        // Subtle physical phone tilt indicator rotating to show how hard the phone is spinning
-        // while the actual video horizon remains locked flat
         rotate(degrees = -telemetry.rawRollDeg, pivot = Offset(cx, cy)) {
           val tiltRadius = 56.dp.toPx()
           drawCircle(
@@ -141,7 +153,6 @@ fun HorizonHudOverlay(
                 pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 10f), 0f),
               ),
           )
-          // Top phone-body tick
           drawLine(
             color = if (isLocked) HorizonGold.copy(alpha = 0.85f) else lockColor,
             start = Offset(cx, cy - tiltRadius - 6.dp.toPx()),
@@ -151,7 +162,6 @@ fun HorizonHudOverlay(
           )
         }
 
-        // Live 3-axis EIS pitch/yaw optical stabilization spring dot
         if (smartEisEnabled) {
           val eisDotDx = (telemetry.eisShiftXUv * 220f).dp.toPx()
           val eisDotDy = (-telemetry.eisShiftYUv * 220f).dp.toPx()
@@ -163,7 +173,6 @@ fun HorizonHudOverlay(
           )
         }
 
-        // Center crosshair dot
         drawCircle(
           color = lockColor,
           radius = 3.dp.toPx(),
@@ -171,18 +180,24 @@ fun HorizonHudOverlay(
         )
       }
 
-      // Tap-to-focus reticle
-      if (focusTapOffset != null) {
-        val boxRadius = 28.dp.toPx()
+      // Tap-to-focus Liquid Glass optical bloom reticle
+      if (focusTapOffset != null && focusAlpha.value > 0.01f) {
+        val boxRadius = 28.dp.toPx() * focusScale.value
         drawCircle(
-          color = CyanTelemetry,
+          color = CyanTelemetry.copy(alpha = 0.92f * focusAlpha.value),
           radius = boxRadius,
           center = focusTapOffset,
-          style = Stroke(width = 2.dp.toPx()),
+          style = Stroke(width = 1.8.dp.toPx()),
         )
         drawCircle(
-          color = CyanTelemetry.copy(alpha = 0.25f),
-          radius = 6.dp.toPx(),
+          color = Color.White.copy(alpha = 0.25f * focusAlpha.value),
+          radius = boxRadius * 0.78f,
+          center = focusTapOffset,
+          style = Stroke(width = 0.8.dp.toPx()),
+        )
+        drawCircle(
+          color = CyanTelemetry.copy(alpha = 0.30f * focusAlpha.value),
+          radius = 5.dp.toPx(),
           center = focusTapOffset,
         )
       }
