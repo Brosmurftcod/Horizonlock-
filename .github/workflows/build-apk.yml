@@ -19,6 +19,10 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Decode debug keystore
+        run: |
+          base64 -d debug.keystore.base64 > debug.keystore
+
       - name: Build APK
         run: |
           chmod +x gradlew
